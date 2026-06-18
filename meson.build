@@ -3256,7 +3256,12 @@ disassemblers = {
   'loongarch' : ['CONFIG_LOONGARCH_DIS'],
 }
 
-have_ivshmem = config_host_data.get('CONFIG_EVENTFD')
+# AppSandbox: ivshmem-pci (plain variant) needs no eventfd — it only maps a memdev as a
+# PCI BAR. The eventfd/doorbell path is never reached by ivshmem-plain, and ivshmem-pci.c
+# uses only the cross-platform EventNotifier abstraction, so the device builds on macOS/HVF.
+# Force the device on; keep the eventfd-only contrib client/server gated separately.
+have_ivshmem_server = config_host_data.get('CONFIG_EVENTFD')
+have_ivshmem = true
 host_kconfig = \
   (get_option('fuzzing') ? ['CONFIG_FUZZ=y'] : []) + \
   (have_tpm ? ['CONFIG_TPM=y'] : []) + \
@@ -4567,7 +4572,7 @@ if have_tools
     endif
   endif
 
-  if have_ivshmem
+  if have_ivshmem_server
     subdir('contrib/ivshmem-client')
     subdir('contrib/ivshmem-server')
   endif
