@@ -20,10 +20,13 @@
 #include <sys/eventfd.h>
 #endif
 
-#ifdef CONFIG_EVENTFD
 /*
  * Initialize @e with existing file descriptor @fd.
  * @fd must be a genuine eventfd object, emulation with pipe won't do.
+ *
+ * AppSandbox: defined unconditionally (was #ifdef CONFIG_EVENTFD) so ivshmem-pci
+ * links on non-eventfd hosts (macOS/HVF). Body uses no eventfd-specific API; only
+ * the ivshmem doorbell/server path calls it, and ivshmem-plain never does.
  */
 void event_notifier_init_fd(EventNotifier *e, int fd)
 {
@@ -31,7 +34,6 @@ void event_notifier_init_fd(EventNotifier *e, int fd)
     e->wfd = fd;
     e->initialized = true;
 }
-#endif
 
 int event_notifier_init(EventNotifier *e, int active)
 {
