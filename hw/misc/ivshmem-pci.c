@@ -110,6 +110,7 @@ struct IVShmemState {
     Peer *peers;
     int nb_peers;               /* space in @peers[] */
     uint32_t vectors;
+    uint32_t x_device_id;       /* ASB: override PCI device id (e.g. 0x1111 for the GPU ivshmem) */
     MSIVector *msi_vectors;
     uint64_t msg_buf;           /* buffer for receiving server messages */
     int msg_buffered_bytes;     /* #bytes in @msg_buf */
@@ -1050,11 +1051,20 @@ static const Property ivshmem_plain_properties[] = {
     DEFINE_PROP_ON_OFF_AUTO("master", IVShmemState, master, ON_OFF_AUTO_OFF),
     DEFINE_PROP_LINK("memdev", IVShmemState, hostmem, TYPE_MEMORY_BACKEND,
                      HostMemoryBackend *),
+    /* ASB: distinguish the GPU ivshmem (DEV_1111) from the transport ivshmem (DEV_1110) so a
+     * separate guest driver (coskmd) binds it without colliding with asb_ivshmem. */
+    DEFINE_PROP_UINT32("x-device-id", IVShmemState, x_device_id, 0),
 };
 
 static void ivshmem_plain_realize(PCIDevice *dev, Error **errp)
 {
     IVShmemState *s = IVSHMEM_COMMON(dev);
+
+    /* ASB: override the PCI device id (config space was stamped with DEV_1110 by the PCI core from
+     * the class before this realize ran). Lets the GPU instance present as 1AF4:1111. */
+    if (s->x_device_id) {
+        pci_set_word(dev->config + PCI_DEVICE_ID, s->x_device_id);
+    }
 
     if (!s->hostmem) {
         error_setg(errp, "You must specify a 'memdev'");
