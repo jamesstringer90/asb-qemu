@@ -1,3 +1,19 @@
+======================
+AppSandbox QEMU fork
+======================
+
+This branch is based on QEMU **11.1.3** and preserves AppSandbox's four
+ivshmem changes: the non-eventfd host build support, the portable
+``event_notifier_init_fd`` implementation, the non-Linux Kconfig support,
+and the optional ``x-device-id`` override for a second ivshmem device.
+
+For AppSandbox build and usage documentation, see the
+`AppSandbox repository <https://github.com/jamesstringer90/appsandbox>`_.
+AppSandbox includes QEMU inside its macOS app.
+The pinned source revision and packaging scripts are in that repository's
+``vendor/qemu-ivshmem`` directory. Upstream QEMU documentation follows below.
+
+
 ===========
 QEMU README
 ===========
