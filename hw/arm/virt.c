@@ -67,6 +67,7 @@
 #include "hw/arm/fdt.h"
 #include "hw/intc/arm_gic.h"
 #include "hw/intc/arm_gicv3_common.h"
+#include "hw/intc/arm_gicv3.h"
 #include "hw/intc/arm_gicv3_its_common.h"
 #include "hw/intc/arm_gicv5_common.h"
 #include "hw/core/irq.h"
@@ -1421,7 +1422,20 @@ static void create_gicv3(VirtMachineState *vms, MemoryRegion *mem)
      */
     qdev_prop_set_uint32(vms->gic, "num-irq", NUM_IRQS + 32);
     if (!kvm_irqchip_in_kernel() && !hvf_irqchip_in_kernel()) {
-        qdev_prop_set_bit(vms->gic, "has-security-extensions", vms->secure);
+        qdev_prop_set_bit(vms->gic, "has-security-extensions",
+                          vms->secure || vms->asb_hyperv_hal_probe);
+        if (vms->asb_hyperv_hal_probe) {
+            /* Model firmware's handoff to a nonsecure Hyper-V guest. */
+            ARM_GICV3_COMMON(vms->gic)->irq_reset_nonsecure = true;
+        }
+    }
+    if (vms->asb_hyperv_native_hal_probe) {
+        if (!hvf_irqchip_in_kernel()) {
+            error_report("Native Hyper-V HAL lab requires the platform GIC");
+            exit(EXIT_FAILURE);
+        }
+        qdev_prop_set_bit(vms->gic, "x-asb-nonsecure-view", true);
+        ARM_GICV3_COMMON(vms->gic)->irq_reset_nonsecure = true;
     }
 
     nb_redist_regions = virt_gicv3_redist_region_count(vms);
@@ -2417,6 +2431,14 @@ void virt_machine_done(Notifier *notifier, void *data)
     ARMCPU *cpu = ARM_CPU(first_cpu);
     struct arm_boot_info *info = &vms->bootinfo;
     AddressSpace *as = arm_boot_address_space(cpu, info);
+
+    if (vms->asb_hyperv_synic_probe) {
+        if (!vms->asb_synic_init) {
+            error_report("SynIC lab requires the ARM64 HVF backend");
+            exit(EXIT_FAILURE);
+        }
+        vms->asb_synic_init(vms);
+    }
 
     cxl_hook_up_pxb_registers(vms->bus, &vms->cxl_devices_state,
                               &error_fatal);
@@ -3525,6 +3547,109 @@ static char *virt_get_oem_id(Object *obj, Error **errp)
     return g_strdup(vms->oem_id);
 }
 
+static bool virt_get_asb_vmbus_probe(Object *obj, Error **errp)
+{
+    return VIRT_MACHINE(obj)->asb_vmbus_probe;
+}
+
+static void virt_set_asb_vmbus_probe(Object *obj, bool value, Error **errp)
+{
+    VIRT_MACHINE(obj)->asb_vmbus_probe = value;
+}
+
+static bool virt_get_asb_hyperv_probe(Object *obj, Error **errp)
+{
+    return VIRT_MACHINE(obj)->asb_hyperv_probe;
+}
+
+static void virt_set_asb_hyperv_probe(Object *obj, bool value, Error **errp)
+{
+    VIRT_MACHINE(obj)->asb_hyperv_probe = value;
+}
+
+static bool virt_get_asb_hyperv_zero_info_page_probe(Object *obj, Error **errp)
+{
+    return VIRT_MACHINE(obj)->asb_hyperv_zero_info_page_probe;
+}
+
+static void virt_set_asb_hyperv_zero_info_page_probe(Object *obj, bool value,
+                                                   Error **errp)
+{
+    VIRT_MACHINE(obj)->asb_hyperv_zero_info_page_probe = value;
+}
+
+static bool virt_get_asb_hyperv_info_page_register_probe(Object *obj, Error **errp)
+{
+    return VIRT_MACHINE(obj)->asb_hyperv_info_page_register_probe;
+}
+
+static void virt_set_asb_hyperv_info_page_register_probe(Object *obj, bool value,
+                                                       Error **errp)
+{
+    VIRT_MACHINE(obj)->asb_hyperv_info_page_register_probe = value;
+}
+
+static bool virt_get_asb_hyperv_arm64_init_probe(Object *obj, Error **errp)
+{
+    return VIRT_MACHINE(obj)->asb_hyperv_arm64_init_probe;
+}
+
+static void virt_set_asb_hyperv_arm64_init_probe(Object *obj, bool value,
+                                              Error **errp)
+{
+    VIRT_MACHINE(obj)->asb_hyperv_arm64_init_probe = value;
+}
+
+bool virt_asb_synic_inject(VirtMachineState *vms, unsigned cpu, unsigned intid)
+{
+    if (!object_dynamic_cast(OBJECT(vms->gic), TYPE_ARM_GICV3) ||
+        cpu >= MACHINE(vms)->smp.cpus || intid >= GIC_INTERNAL) {
+        return false;
+    }
+    arm_gicv3_inject_private(ARM_GICV3(vms->gic), cpu, intid);
+    return true;
+}
+
+static bool virt_get_asb_hyperv_synic_probe(Object *obj, Error **errp)
+{
+    return VIRT_MACHINE(obj)->asb_hyperv_synic_probe;
+}
+
+static bool virt_get_asb_hyperv_hal_probe(Object *obj, Error **errp)
+{
+    return VIRT_MACHINE(obj)->asb_hyperv_hal_probe;
+}
+
+static void virt_set_asb_hyperv_hal_probe(Object *obj, bool value, Error **errp)
+{
+    VIRT_MACHINE(obj)->asb_hyperv_hal_probe = value;
+}
+
+static bool virt_get_asb_hyperv_native_hal_probe(Object *obj, Error **errp)
+{
+    return VIRT_MACHINE(obj)->asb_hyperv_native_hal_probe;
+}
+
+static void virt_set_asb_hyperv_native_hal_probe(Object *obj, bool value, Error **errp)
+{
+    VIRT_MACHINE(obj)->asb_hyperv_native_hal_probe = value;
+}
+
+static bool virt_get_asb_gpupv_channels(Object *obj, Error **errp)
+{
+    return VIRT_MACHINE(obj)->asb_gpupv_channels;
+}
+
+static void virt_set_asb_gpupv_channels(Object *obj, bool value, Error **errp)
+{
+    VIRT_MACHINE(obj)->asb_gpupv_channels = value;
+}
+
+static void virt_set_asb_hyperv_synic_probe(Object *obj, bool value, Error **errp)
+{
+    VIRT_MACHINE(obj)->asb_hyperv_synic_probe = value;
+}
+
 static void virt_set_oem_id(Object *obj, const char *value, Error **errp)
 {
     VirtMachineState *vms = VIRT_MACHINE(obj);
@@ -4334,6 +4459,41 @@ static void virt_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_str(oc, "x-oem-id",
                                   virt_get_oem_id,
                                   virt_set_oem_id);
+    object_class_property_add_bool(oc, "x-asb-vmbus-probe",
+                                  virt_get_asb_vmbus_probe,
+                                  virt_set_asb_vmbus_probe);
+    object_class_property_add_bool(oc, "x-asb-hyperv-probe",
+                                  virt_get_asb_hyperv_probe,
+                                  virt_set_asb_hyperv_probe);
+    object_class_property_add_bool(oc, "x-asb-hyperv-zero-info-page-probe",
+                                  virt_get_asb_hyperv_zero_info_page_probe,
+                                  virt_set_asb_hyperv_zero_info_page_probe);
+    object_class_property_set_description(oc, "x-asb-hyperv-zero-info-page-probe",
+        "Experimental zero GPA response for ARM64 partition info page; not a page implementation");
+    object_class_property_add_bool(oc, "x-asb-hyperv-info-page-register-probe",
+                                  virt_get_asb_hyperv_info_page_register_probe,
+                                  virt_set_asb_hyperv_info_page_register_probe);
+    object_class_property_set_description(oc, "x-asb-hyperv-info-page-register-probe",
+        "Experimental partition-info page registration only; no page contents implemented");
+    object_class_property_add_bool(oc, "x-asb-hyperv-arm64-init-probe",
+                                  virt_get_asb_hyperv_arm64_init_probe,
+                                  virt_set_asb_hyperv_arm64_init_probe);
+    object_class_property_set_description(oc, "x-asb-hyperv-arm64-init-probe",
+        "Experimental ARM64 page, TLBI and synthetic-vector initialization; no SynIC");
+    object_class_property_add_bool(oc, "x-asb-hyperv-synic-probe",
+                                  virt_get_asb_hyperv_synic_probe,
+                                  virt_set_asb_hyperv_synic_probe);
+    object_class_property_add_bool(oc, "x-asb-hyperv-hal-probe",
+                                  virt_get_asb_hyperv_hal_probe,
+                                  virt_set_asb_hyperv_hal_probe);
+    object_class_property_add_bool(oc, "x-asb-hyperv-native-hal-probe",
+                                  virt_get_asb_hyperv_native_hal_probe,
+                                  virt_set_asb_hyperv_native_hal_probe);
+    object_class_property_add_bool(oc, "x-asb-gpupv-channels",
+                                  virt_get_asb_gpupv_channels,
+                                  virt_set_asb_gpupv_channels);
+    object_class_property_set_description(oc, "x-asb-vmbus-probe",
+        "Expose a diagnostic ACPI VMBus node (no SynIC implementation)");
     object_class_property_set_description(oc, "x-oem-id",
                                           "Override the default value of field OEMID "
                                           "in ACPI table header."

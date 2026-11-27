@@ -95,6 +95,7 @@ aspeed_intc_unmask(const char *s, uint32_t change, uint32_t value) "%s: UnMask: 
 aspeed_intc_all_isr_done_bit(const char *s, int inpin_idx, int bit) "%s: All source ISR execution are done from specific bit: %d-%d"
 
 # arm_gic.c
+asb_gic_ns_access(bool write, uint64_t offset, unsigned size, uint64_t value, int status) "write=%d offset=0x%"PRIx64" size=%u value=0x%"PRIx64" status=0x%x"
 gic_enable_irq(int irq) "irq %d enabled"
 gic_disable_irq(int irq) "irq %d disabled"
 gic_set_irq(int irq, int level, int cpumask, int target) "irq %d level %d cpumask 0x%x target 0x%x"

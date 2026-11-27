@@ -75,6 +75,10 @@ struct VMBusDeviceClass {
      * side, when there's work to do with the data in the channel ring buffers.
      */
     VMBusChannelNotifyCb chan_notify_cb;
+    /* Presence opts a bounded, nonblocking worker into BQL-owned vCPU
+     * dispatch. The predicate may select reactor dispatch at runtime. */
+    bool (*chan_notify_vcpu_enabled)(VMBusDevice *dev);
+    AioContext *(*chan_aio_context)(VMBusDevice *dev);
 };
 
 struct VMBusDevice {
@@ -200,6 +204,10 @@ void vmbus_put_gpadl(VMBusGpadl *gpadl);
  * @gpadl must be valid.
  */
 uint32_t vmbus_gpadl_len(VMBusGpadl *gpadl);
+
+/* Copy exactly len bytes from a live GPADL into host storage. */
+ssize_t vmbus_gpadl_to_buf(VMBusChannel *chan, VMBusGpadl *gpadl,
+                          uint32_t off, void *buf, uint32_t len);
 
 /*
  * Copy data from @iov to @gpadl at offset @off.

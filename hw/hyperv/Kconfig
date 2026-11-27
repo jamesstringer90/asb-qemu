@@ -1,11 +1,11 @@
 config HYPERV
     bool
-    depends on KVM
+    depends on KVM || HVF
 
 config HYPERV_TESTDEV
     bool
     default y if TEST_DEVICES
-    depends on HYPERV
+    depends on HYPERV && KVM
 
 config VMBUS
     bool

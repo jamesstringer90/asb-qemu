@@ -20,6 +20,8 @@
 #include "gicv3_internal.h"
 #include "vgic_common.h"
 #include "qom/object.h"
+#include "hw/core/qdev-properties.h"
+#include "trace.h"
 #include "target/arm/cpregs.h"
 #include <Hypervisor/Hypervisor.h>
 
@@ -42,6 +44,7 @@ typedef struct HVFGICv3State {
     GICv3State parent_obj;
     uint32_t size;
     void *state;
+    bool asb_nonsecure_view;
 } HVFGICv3State;
 
 DECLARE_OBJ_CHECKERS(HVFGICv3State, HVFARMGICv3Class,
@@ -82,6 +85,104 @@ DECLARE_OBJ_CHECKERS(HVFGICv3State, HVFARMGICv3Class,
 
 #define hv_gic_set_ich_reg(vcpu, reg, value) \
     assert_hvf_ok(hv_gic_set_ich_reg(vcpu, reg, value))
+
+/* An EL1-only partition sees the nonsecure GIC distributor register view.
+ * Apple's native GIC has one security state; retain all real interrupt state
+ * there while presenting the NS aliases described by QEMU's GICv3 model.
+ * No guest interrupt enables are forced. All SPIs/PPIs are owned by Group 1
+ * at reset, as in a nonsecure firmware handoff. */
+static bool asb_gic_ns_razwi(hwaddr offset)
+{
+    return (offset >= 0x80 && offset < 0x100) ||
+           (offset >= 0xd00 && offset < 0xf00);
+}
+
+static uint64_t asb_gic_ns_read(void *opaque, hwaddr offset, unsigned size)
+{
+    uint64_t value = 0;
+    hwaddr reg = offset & ~UINT64_C(3);
+    bool router = offset >= 0x6000 && offset < 0x8000;
+    if (asb_gic_ns_razwi(offset)) {
+        return 0;
+    }
+    if (router) {
+        reg = offset & ~UINT64_C(7);
+    } else if (size == 8) {
+        return asb_gic_ns_read(opaque, offset, 4) |
+               (asb_gic_ns_read(opaque, offset + 4, 4) << 32);
+    }
+    /* Parenthesized API name intentionally bypasses the assertion wrapper.
+     * Reserved or unsupported guest register accesses must not abort QEMU. */
+    hv_return_t status = (hv_gic_get_distributor_reg)(reg, &value);
+    if (status != HV_SUCCESS) {
+        trace_asb_gic_ns_access(false, offset, size, 0, status);
+        return 0;
+    }
+    if (reg == GICD_TYPER) {
+        value |= UINT64_C(1) << 10; /* SecurityExtn in the guest NS view. */
+    } else if (reg == GICD_CTLR) {
+        value &= GICD_CTLR_RWP | GICD_CTLR_ARE | GICD_CTLR_EN_GRP1NS;
+    }
+    value >>= 8 * (offset - reg);
+    value &= size == 8 ? UINT64_MAX : (UINT64_C(1) << (8 * size)) - 1;
+    if (reg == GICD_CTLR || reg == GICD_TYPER) {
+        trace_asb_gic_ns_access(false, offset, size, value, status);
+    }
+    return value;
+}
+
+static void asb_gic_ns_write(void *opaque, hwaddr offset, uint64_t value,
+                             unsigned size)
+{
+    if (asb_gic_ns_razwi(offset)) {
+        return;
+    }
+    bool router = offset >= 0x6000 && offset < 0x8000;
+    unsigned width = router ? 8 : 4;
+    hwaddr reg = offset & ~((hwaddr)width - 1);
+    if (!router && size == 8) {
+        asb_gic_ns_write(opaque, offset, value & UINT32_MAX, 4);
+        asb_gic_ns_write(opaque, offset + 4, value >> 32, 4);
+        return;
+    }
+    uint64_t mask = size == 8 ? UINT64_MAX : (UINT64_C(1) << (8 * size)) - 1;
+    unsigned shift = 8 * (offset - reg);
+    value = (value & mask) << shift;
+    bool write_one = reg >= 0x100 && reg < 0x400;
+    if (size != width && !write_one) {
+        uint64_t old;
+        hv_return_t status = (hv_gic_get_distributor_reg)(reg, &old);
+        if (status != HV_SUCCESS) {
+            trace_asb_gic_ns_access(true, offset, size, value, status);
+            return;
+        }
+        value |= old & ~(mask << shift);
+    }
+    if (reg == GICD_CTLR) {
+        /* With affinity routing, NS EnableGrp1A is bit 1, not bit 0.
+         * Preserve native DS/ARE and update only its Group 1 enable. */
+        uint64_t old;
+        hv_return_t status = (hv_gic_get_distributor_reg)(reg, &old);
+        if (status != HV_SUCCESS) {
+            trace_asb_gic_ns_access(true, offset, size, value, status);
+            return;
+        }
+        value = (old & ~GICD_CTLR_EN_GRP1NS) |
+                (value & GICD_CTLR_EN_GRP1NS);
+    }
+    hv_return_t status = (hv_gic_set_distributor_reg)(reg, value);
+    if (status != HV_SUCCESS || reg == GICD_CTLR) {
+        trace_asb_gic_ns_access(true, offset, size, value, status);
+    }
+}
+
+static const MemoryRegionOps asb_gic_ns_ops = {
+    .read = asb_gic_ns_read,
+    .write = asb_gic_ns_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 8 },
+    .impl = { .min_access_size = 1, .max_access_size = 8 },
+};
 
 static void hvf_dist_get_priority(GICv3State *s,
                                   hv_gic_distributor_reg_t offset,
@@ -707,7 +808,8 @@ static void hvf_gicv3_realize(DeviceState *dev, Error **errp)
         return;
     }
 
-    gicv3_init_irqs_and_mmio(s, hvf_gicv3_set_irq, NULL);
+    gicv3_init_irqs_and_mmio(s, hvf_gicv3_set_irq,
+        HVF_GICV3(dev)->asb_nonsecure_view ? &asb_gic_ns_ops : NULL);
 
     for (i = 0; i < s->num_cpu; i++) {
         ARMCPU *cpu = ARM_CPU(qemu_get_cpu(i));
@@ -807,6 +909,10 @@ static void hvf_gicv3_class_init(ObjectClass *klass, const void *data)
     ResettableClass *rc = RESETTABLE_CLASS(klass);
     ARMGICv3CommonClass *agcc = ARM_GICV3_COMMON_CLASS(klass);
     HVFARMGICv3Class *kgc = HVF_GICV3_CLASS(klass);
+    static const Property properties[] = {
+        DEFINE_PROP_BOOL("x-asb-nonsecure-view", HVFGICv3State, asb_nonsecure_view, false),
+    };
+    device_class_set_props(dc, properties);
 
     agcc->pre_save = hvf_gicv3_get;
     agcc->post_load = hvf_gicv3_put;

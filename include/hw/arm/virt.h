@@ -167,6 +167,19 @@ struct VirtMachineState {
     PFlashCFI01 *flash[2];
     bool secure;
     bool highmem;
+    bool asb_vmbus_probe;
+    bool asb_hyperv_probe;
+    bool asb_hyperv_zero_info_page_probe;
+    bool asb_hyperv_info_page_register_probe;
+    bool asb_hyperv_arm64_init_probe;
+    bool asb_hyperv_synic_probe;
+    bool asb_hyperv_hal_probe;
+    bool asb_hyperv_native_hal_probe;
+    bool asb_gpupv_channels;
+    void (*asb_synic_init)(struct VirtMachineState *vms);
+    uint64_t asb_hyperv_info_page_register;
+    uint64_t asb_hyperv_guest_id;
+    uint64_t asb_hyperv_cpu_management_version;
     bool highmem_compact;
     bool highmem_cxl;
     bool highmem_ecam;
@@ -256,5 +269,7 @@ static inline int virt_gicv3_redist_region_count(VirtMachineState *vms)
     return (MACHINE(vms)->smp.cpus > redist0_capacity &&
             vms->highmem_redists) ? 2 : 1;
 }
+
+bool virt_asb_synic_inject(VirtMachineState *vms, unsigned cpu, unsigned intid);
 
 #endif /* QEMU_ARM_VIRT_H */

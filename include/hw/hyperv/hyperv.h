@@ -21,6 +21,14 @@ typedef struct HvSintRoute HvSintRoute;
  * becomes known, before unblocking the connection for further messages
  */
 typedef void (*HvSintMsgCb)(void *data, int status);
+/* Optional userspace interrupt backend (for ARM64 HVF). */
+typedef int (*HvSintIrqHandler)(CPUState *cs, uint32_t sint);
+void hyperv_set_sint_irq_handler(HvSintIrqHandler handler);
+void hyperv_synic_eom(CPUState *cs);
+bool hyperv_synic_sint_pending(CPUState *cs, uint32_t sint);
+/* Caller runs on the target CPU. Busy slots retain a pending notification. */
+int hyperv_synic_post_message(CPUState *cs, uint32_t sint,
+                              const struct hyperv_message *msg);
 
 HvSintRoute *hyperv_sint_route_new(uint32_t vp_index, uint32_t sint,
                                    HvSintMsgCb cb, void *cb_data);
@@ -58,6 +66,15 @@ int hyperv_set_msg_handler(uint32_t conn_id, HvMsgHandler handler, void *data);
  * If @notifier is NULL clear the association.
  */
 int hyperv_set_event_flag_handler(uint32_t conn_id, EventNotifier *notifier);
+/*
+ * Optional bounded userspace dispatch while BQL is already held. The callback
+ * must be safe on any BQL-owning thread and may not wait for guest/GPU work.
+ * Without BQL (or with kernel eventfd delivery), retain notifier dispatch.
+ * Registration/removal and callback target lifetime must be protected by BQL.
+ */
+typedef void (*HvEventFlagHandler)(void *opaque);
+int hyperv_set_event_flag_handler_full(uint32_t conn_id, EventNotifier *notifier,
+                                     HvEventFlagHandler handler, void *opaque);
 
 /*
  * Process HV_POST_MESSAGE hypercall: parse the data in the guest memory as
@@ -65,6 +82,7 @@ int hyperv_set_event_flag_handler(uint32_t conn_id, EventNotifier *notifier);
  * connection on the message contained therein.
  */
 uint16_t hyperv_hcall_post_message(uint64_t param, bool fast);
+uint16_t hyperv_hcall_post_message_data(const struct hyperv_post_message_input *msg);
 /*
  * Process HV_SIGNAL_EVENT hypercall: signal the EventNotifier associated with
  * the connection as specified in @param.

@@ -12,12 +12,17 @@
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
 #include "qemu/log.h"
+#include "qemu/units.h"
+#include "qemu/seqlock.h"
+#include "hw/hyperv/asb-gpupv.h"
 
 #include "system/runstate.h"
+#include "system/reset.h"
 #include "system/hvf.h"
 #include "system/hvf_int.h"
 #include "system/hw_accel.h"
 #include "hvf_arm.h"
+#include "asb-synic.h"
 #include "cpregs.h"
 #include "cpu-sysregs.h"
 
@@ -317,6 +322,10 @@ static uint32_t chosen_ipa_bit_size;
 typedef struct HVFVTimer {
     /* Vtimer value during migration and paused state */
     uint64_t vtimer_val;
+    uint64_t reference_control;
+    uint64_t reference_scale;
+    uint64_t reference_offset;
+    uint32_t reference_sequence;
 } HVFVTimer;
 
 static HVFVTimer vtimer;
@@ -1355,7 +1364,12 @@ hv_return_t hvf_arch_vm_create(MachineState *ms, uint32_t pa_range)
              * but past hv_vm_create()
              */
             hv_gic_config_t cfg = hv_gic_config_create();
-            hv_gic_config_set_distributor_base(cfg, 0x08000000);
+            bool asb_native_view = object_dynamic_cast(OBJECT(ms), TYPE_VIRT_MACHINE) &&
+                VIRT_MACHINE(ms)->asb_hyperv_native_hal_probe;
+            /* The guest's original distributor GPA is served by the checked
+             * NS view. Redistributors and native interrupt state stay native. */
+            hv_gic_config_set_distributor_base(cfg,
+                asb_native_view ? UINT64_C(0xf00000000) : UINT64_C(0x08000000));
             hv_gic_config_set_redistributor_base(cfg, 0x080A0000);
             ret = hv_gic_create(cfg);
             if (ret != HV_SUCCESS) {
@@ -1481,6 +1495,22 @@ int hvf_arch_init_vcpu(CPUState *cpu)
 
     pfr = GET_IDREG(&arm_cpu->isar, ID_AA64PFR0);
     pfr |= env->gicv3state ? (1 << 24) : 0;
+    MachineState *asb_machine = MACHINE(qdev_get_machine());
+    if (object_dynamic_cast(OBJECT(asb_machine), TYPE_VIRT_MACHINE) &&
+        (VIRT_MACHINE(asb_machine)->asb_hyperv_hal_probe ||
+         VIRT_MACHINE(asb_machine)->asb_hyperv_native_hal_probe)) {
+        VirtMachineState *asb_vms = VIRT_MACHINE(asb_machine);
+        if (!asb_vms->asb_hyperv_synic_probe ||
+            (asb_vms->asb_hyperv_hal_probe && hvf_irqchip_in_kernel()) ||
+            (asb_vms->asb_hyperv_native_hal_probe && !hvf_irqchip_in_kernel()) ||
+            (asb_vms->asb_hyperv_hal_probe && asb_vms->asb_hyperv_native_hal_probe)) {
+            error_report("Hyper-V HAL lab requires SynIC and its selected GIC backend");
+            exit(EXIT_FAILURE);
+        }
+        /* Windows tests EL2's identification before enabling its enlightened
+         * HAL interrupt profile. Actual guest execution remains at EL1. */
+        pfr = (pfr & ~UINT64_C(0xf00)) | UINT64_C(0x100);
+    }
     ret = hv_vcpu_set_sys_reg(cpu->accel->fd, HV_SYS_REG_ID_AA64PFR0_EL1, pfr);
     assert_hvf_ok(ret);
 
@@ -2205,6 +2235,42 @@ static int hvf_inject_interrupts(CPUState *cpu)
     return 0;
 }
 
+static QemuSeqLock asb_gpu_clock_lock;
+static uint64_t asb_gpu_clock_start, asb_gpu_clock_offset, asb_gpu_clock_origin;
+static mach_timebase_info_data_t asb_gpu_clock_timebase;
+static uint32_t asb_gpu_clock_frequency;
+
+static void asb_gpu_clock_publish(bool running, bool rebase)
+{
+    seqlock_write_begin(&asb_gpu_clock_lock);
+    if (rebase) {
+        qatomic_set(&asb_gpu_clock_origin, asb_gpu_clock_origin + 1);
+    }
+    qatomic_set(&asb_gpu_clock_offset, hvf_state->vtimer_offset);
+    qatomic_set(&asb_gpu_clock_start, running ? mach_absolute_time() : 0);
+    seqlock_write_end(&asb_gpu_clock_lock);
+}
+
+static bool asb_gpu_clock_snapshot(uint64_t host_ns, AsbGpuPvClockSample *sample)
+{
+    unsigned sequence = seqlock_read_begin(&asb_gpu_clock_lock);
+    uint64_t start = qatomic_read(&asb_gpu_clock_start);
+    uint64_t offset = qatomic_read(&asb_gpu_clock_offset);
+    uint64_t origin = qatomic_read(&asb_gpu_clock_origin);
+    uint64_t now = mach_absolute_time();
+    uint32_t numerator = asb_gpu_clock_timebase.numer;
+    __uint128_t ticks = host_ns
+        ? ((__uint128_t)host_ns * asb_gpu_clock_timebase.denom + numerator - 1) / numerator
+        : now;
+    if (seqlock_read_retry(&asb_gpu_clock_lock, sequence) || !start ||
+        ticks < start || ticks > now || ticks < offset) {
+        return false;
+    }
+    *sample = (AsbGpuPvClockSample){sequence, origin, (uint64_t)ticks - offset,
+                                    asb_gpu_clock_frequency};
+    return true;
+}
+
 static uint64_t hvf_vtimer_val_raw(void)
 {
     /*
@@ -2332,6 +2398,471 @@ static void hvf_sync_vtimer(CPUState *cpu)
         assert_hvf_ok(r);
         cpu->accel->vtimer_masked = false;
     }
+}
+
+/* Hyper-V partition reference clock for ARM64 HVF.
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * ReferenceTsc (0x90017) and the sequence/scale/offset page follow the TLFS
+ * Timers contract. CNTVCT uses HVF's pause-adjusted mach_absolute_time domain.
+ * Writers own the BQL; vCPUs read only the published, sequenced guest page.
+ */
+static uint64_t asb_refclock_scale(void)
+{
+    mach_timebase_info_data_t info;
+    mach_timebase_info(&info);
+    /* Convert host counter ticks to 100 ns units without floating point. */
+    __uint128_t scale = ((__uint128_t)info.numer << 64) /
+                        (UINT64_C(100) * info.denom);
+    g_assert(scale && scale <= UINT64_MAX);
+    return scale;
+}
+
+static uint64_t asb_refclock_convert(uint64_t counter, uint64_t scale,
+                                     uint64_t offset)
+{
+    return (uint64_t)(((__uint128_t)counter * scale) >> 64) + offset;
+}
+
+static uint64_t asb_refclock_now(void)
+{
+    uint64_t counter = hvf_vtimer_val_raw();
+    if (!vtimer.reference_scale) {
+        vtimer.reference_scale = asb_refclock_scale();
+        vtimer.reference_offset = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 100 -
+            asb_refclock_convert(counter, vtimer.reference_scale, 0);
+    }
+    /* Fallback register reads use exactly the page's arithmetic, preventing
+     * a backwards step when a reader switches between the two paths. */
+    return asb_refclock_convert(counter, vtimer.reference_scale,
+                                vtimer.reference_offset);
+}
+
+static uint8_t *asb_refclock_page(uint64_t control, MemoryRegion **region,
+                                 hwaddr *offset)
+{
+    hwaddr length = 4096;
+    *region = address_space_translate(&address_space_memory,
+        control & ~UINT64_C(0xfff), offset, &length, true,
+        MEMTXATTRS_UNSPECIFIED);
+    if (length < 4096 || !memory_region_is_ram(*region) ||
+        memory_region_is_rom(*region) || memory_region_is_ram_device(*region) ||
+        (*region)->readonly) {
+        return NULL;
+    }
+    return memory_region_get_ram_ptr(*region) + *offset;
+}
+
+static void asb_refclock_invalidate(void)
+{
+    if (!(vtimer.reference_control & 1)) {
+        return;
+    }
+    WITH_RCU_READ_LOCK_GUARD() {
+        MemoryRegion *region;
+        hwaddr offset;
+        uint8_t *page = asb_refclock_page(vtimer.reference_control,
+                                         &region, &offset);
+        if (page) {
+            qatomic_set((uint32_t *)page, 0);
+            smp_wmb();
+            memory_region_set_dirty(region, offset, 4096);
+        }
+    }
+}
+
+static bool asb_refclock_publish(uint64_t control, bool clear)
+{
+    if (!(control & 1)) {
+        asb_refclock_invalidate();
+        vtimer.reference_control = control;
+        return true;
+    }
+    WITH_RCU_READ_LOCK_GUARD() {
+        MemoryRegion *region;
+        hwaddr offset;
+        uint8_t *page = asb_refclock_page(control, &region, &offset);
+        if (!page) {
+            return false; /* Preserve the old registration on invalid memory. */
+        }
+        asb_refclock_invalidate();
+        qatomic_set((uint32_t *)page, 0);
+        smp_wmb();
+        if (clear) {
+            memset(page + 4, 0, 4092);
+        }
+        qatomic_set((uint64_t *)(page + 8), cpu_to_le64(vtimer.reference_scale));
+        qatomic_set((uint64_t *)(page + 16), cpu_to_le64(vtimer.reference_offset));
+        if (!++vtimer.reference_sequence) {
+            ++vtimer.reference_sequence;
+        }
+        smp_wmb();
+        qatomic_set((uint32_t *)page, cpu_to_le32(vtimer.reference_sequence));
+        memory_region_set_dirty(region, offset, 4096);
+        vtimer.reference_control = control;
+    }
+    return true;
+}
+
+static void asb_refclock_resume(void)
+{
+    if (!vtimer.reference_scale) {
+        return;
+    }
+    /* Rebase against the saved virtual counter, including a different host
+     * timebase after restore. HVF updates every vCPU's offset before re-entry. */
+    uint64_t reference = asb_refclock_convert(vtimer.vtimer_val,
+        vtimer.reference_scale, vtimer.reference_offset);
+    vtimer.reference_scale = asb_refclock_scale();
+    vtimer.reference_offset = reference - asb_refclock_convert(vtimer.vtimer_val,
+        vtimer.reference_scale, 0);
+    asb_refclock_publish(vtimer.reference_control, false);
+}
+
+/* ARM64 Hyper-V discovery experiment. Advertise only implemented primitives;
+ * SynIC and message timers require the separate transport laboratory flag.
+ * Register IDs and fast-call ABI follow Microsoft's hvdef and Linux hv_core.c. */
+static bool asb_hyperv_read_register(CPUState *cpu, VirtMachineState *vms,
+                                    uint32_t reg, uint64_t *lo, uint64_t *hi)
+{
+    *lo = *hi = 0;
+    if (vms->asb_hyperv_synic_probe &&
+        ((reg >= 0xa0000 && reg <= 0xa0015) ||
+         (reg >= 0xb0000 && reg <= 0xb0007))) {
+        return asb_synic_read(cpu, reg, lo);
+    }
+    switch (reg) {
+    case 0x100: /* HypervisorVersion: private lab implementation, 1.0.1. */
+        *lo = (UINT64_C(1) << 48) | 1;
+        return true;
+    case 0x200: /* Implemented access: counter, guest ID, VP index, VP regs/fast output. */
+        *lo = (1u << 1) | (1u << 5) | (1u << 6) | (1u << 9) |
+              (UINT64_C(1) << 49) | (UINT64_C(1) << 51);
+        if (vms->asb_hyperv_synic_probe) {
+            *lo |= (1u << 2) | (1u << 3) | (1u << 4) |
+                   (UINT64_C(1) << 36) | (UINT64_C(1) << 37);
+        }
+        if (vms->asb_hyperv_arm64_init_probe) {
+            *hi = UINT64_C(1) << 8; /* ARM64 feature bit 72: crash registers. */
+        }
+        return true;
+    case 0x210 ... 0x214: /* Per-VP crash parameters, recorded in the trace. */
+        if (!vms->asb_hyperv_arm64_init_probe) {
+            return false;
+        }
+        *lo = cpu->accel->asb_hyperv_crash_params[reg - 0x210];
+        return true;
+    case 0x215: /* Only basic CrashNotify, no crash-message buffer facility. */
+        *lo = UINT64_C(1) << 63;
+        return vms->asb_hyperv_arm64_init_probe;
+    case 0x201: /* Never issue an unimplemented long-spin-wait notification. */
+        *lo = UINT64_C(0xffffffff) << 32;
+        return true;
+    case 0x203: /* ARM64 hardware features: HVF uses stage-2 translation. */
+        *lo = 1u << 1;
+        return true;
+    case 0x204: /* No optional CPU management features. */
+    case 0x205: /* No PASID features. */
+    case 0x206: /* No skip-level features. */
+    case 0x207: /* No nested virtualization features. */
+    case 0x208: /* No IPT features. */
+    case 0x209: /* No isolation extensions. */
+        return true;
+    case 0x202: /* ImplementationLimitsInfo. */
+        *lo = MACHINE(vms)->smp.cpus |
+              ((uint64_t)MACHINE(vms)->smp.cpus << 32);
+        return true;
+    case 0x90002: /* GuestOsId. */
+        *lo = qatomic_read(&vms->asb_hyperv_guest_id);
+        return true;
+    case 0x90003: /* VpIndex. */
+        *lo = cpu->cpu_index;
+        return true;
+    case 0x90004: /* TimeRefCount, 100 ns units. */
+        *lo = asb_refclock_now();
+        return true;
+    case 0x90017: /* ReferenceTsc: page GPA, preserved low reserved bits, enable. */
+        *lo = vtimer.reference_control;
+        return true;
+    case 0x90006: /* InterfaceVersion, mu_msvm HvGuestHypercall.h. */
+        *lo = 0x31237648; /* Hv#1, not a Microsoft host version claim. */
+        return true;
+    case 0x90007: /* CpuManagementVersion negotiation; no hotplug advertised. */
+        *lo = qatomic_read(&vms->asb_hyperv_cpu_management_version);
+        return true;
+    case 0x90015:
+        if (vms->asb_hyperv_info_page_register_probe ||
+            vms->asb_hyperv_arm64_init_probe) {
+            *lo = qatomic_read(&vms->asb_hyperv_info_page_register);
+            return true;
+        }
+        /* Explicit A/B probe only: test whether Windows accepts an absent
+         * partition information page. The GPA=0 interpretation is unverified;
+         * no page backing or layout is synthesized and no new feature is
+         * advertised. Keep unsupported-register behavior in the default mode. */
+        return vms->asb_hyperv_zero_info_page_probe;
+    case 0x90016: /* HvArm64RegisterTlbiControl. */
+        if (!vms->asb_hyperv_arm64_init_probe) {
+            return false;
+        }
+        *lo = cpu->accel->asb_hyperv_tlbi_control;
+        return true;
+    case 0x40400: /* HvArm64RegisterSyntheticException, distinct from VBAR_EL1. */
+        if (!vms->asb_hyperv_arm64_init_probe) {
+            return false;
+        }
+        *lo = cpu->accel->asb_hyperv_synthetic_vector;
+        return true;
+    case 0x40401: /* Synthetic ESR: no synthetic exception producers. */
+        return vms->asb_hyperv_arm64_init_probe;
+    default:
+        return false;
+    }
+}
+
+/* Read-only crash diagnostics: bounded PE-header search and exception bytes.
+ * This runs only on an explicit guest CrashNotify in the opt-in lab. */
+static void asb_hyperv_trace_crash_memory(CPUState *cpu)
+{
+    uint64_t *params = cpu->accel->asb_hyperv_crash_params;
+    if (params[0] != 0x7e) {
+        return; /* Other bugchecks assign different meanings to P2/P3/P4. */
+    }
+    uint64_t pc = params[2];
+    uint8_t exception[160], code[32], header[4096];
+    char hex[65] = {0};
+    if (!cpu_memory_rw_debug(cpu, params[3], exception, sizeof(exception), false)) {
+        trace_hvf_gpupv_crash_exception(ldl_le_p(exception),
+            ldq_le_p(exception + 16), ldq_le_p(exception + 32),
+            ldq_le_p(exception + 40));
+    }
+    if (!cpu_memory_rw_debug(cpu, pc, code, sizeof(code), false)) {
+        for (unsigned i = 0; i < sizeof(code); i++) {
+            snprintf(hex + 2 * i, 3, "%02x", code[i]);
+        }
+        trace_hvf_gpupv_crash_code(pc, hex);
+    }
+    uint64_t page = pc & ~UINT64_C(0xfff);
+    for (unsigned i = 0; i < 4096 && page >= 4096; i++, page -= 4096) {
+        uint8_t magic[2];
+        if (cpu_memory_rw_debug(cpu, page, magic, sizeof(magic), false) ||
+            magic[0] != 'M' || magic[1] != 'Z' ||
+            cpu_memory_rw_debug(cpu, page, header, sizeof(header), false)) {
+            continue;
+        }
+        uint32_t pe = ldl_le_p(header + 0x3c);
+        if (pe > sizeof(header) - 160 || ldl_le_p(header + pe) != 0x4550 ||
+            lduw_le_p(header + pe + 24) != 0x20b) {
+            continue;
+        }
+        uint32_t image_size = ldl_le_p(header + pe + 24 + 56);
+        if (image_size < sizeof(header) || pc < page ||
+            pc - page >= image_size || image_size > 128 * MiB) {
+            continue;
+        }
+        char name[96] = "<no export name>";
+        uint32_t export_rva = ldl_le_p(header + pe + 24 + 112);
+        uint8_t exports[40];
+        if (export_rva && export_rva < image_size - sizeof(exports) &&
+            !cpu_memory_rw_debug(cpu, page + export_rva, exports, sizeof(exports), false)) {
+            uint32_t name_rva = ldl_le_p(exports + 12);
+            if (name_rva && name_rva < image_size - sizeof(name) &&
+                !cpu_memory_rw_debug(cpu, page + name_rva, (uint8_t *)name, sizeof(name), false)) {
+                name[sizeof(name) - 1] = 0;
+                for (unsigned n = 0; name[n]; n++) {
+                    if ((uint8_t)name[n] < 32 || (uint8_t)name[n] > 126) {
+                        name[n] = '?';
+                    }
+                }
+            }
+        }
+        name[sizeof(name) - 1] = 0;
+        trace_hvf_gpupv_crash_image(page, image_size, pc - page, name);
+        return;
+    }
+}
+
+static bool asb_hyperv_hvc(CPUState *cpu, CPUARMState *env, uint32_t immediate)
+{
+    Object *machine = OBJECT(qdev_get_machine());
+    VirtMachineState *vms;
+    uint64_t control, status = 2, lo = 0, hi = 0;
+    uint64_t partition;
+    uint32_t reg = 0, vp;
+    uint8_t in[48] = {0}, out[16];
+    bool fast;
+    unsigned base;
+    if (!object_dynamic_cast(machine, TYPE_VIRT_MACHINE)) {
+        return false;
+    }
+    vms = VIRT_MACHINE(machine);
+    if (!vms->asb_hyperv_probe) {
+        return false;
+    }
+    if (immediate == 0 && env->xregs[0] == 0x8600ff01) { /* SMCCC UUID. */
+        env->xregs[0] = 0x4d32ba58;
+        env->xregs[1] = 0xcd244764;
+        env->xregs[2] = 0x8eef6c75;
+        env->xregs[3] = 0x16597024;
+        return true;
+    }
+    if (immediate == 1) {
+        base = 0; /* Windows' documented legacy HVC #1 convention. */
+    } else if (immediate == 0 && env->xregs[0] == 0x46000001) {
+        base = 1; /* SMCCC convention used by Linux. */
+    } else {
+        return false;
+    }
+    control = env->xregs[base];
+    fast = control & (1u << 16);
+    if (vms->asb_hyperv_synic_probe &&
+        ((control & 0xffff) == 0x5c || (control & 0xffff) == 0x5d)) {
+        status = asb_synic_hcall(control, &env->xregs[base + 1]);
+        goto done;
+    }
+    if ((control & 0xffff) != 0x50 && (control & 0xffff) != 0x51) {
+        goto done; /* Unsupported hypercall, never report success. */
+    }
+    status = 5; /* InvalidParameter. Single-register operations only for now. */
+    if (((control >> 32) & 0xfff) != 1 || (control >> 48) != 0) {
+        goto done;
+    }
+    if (fast) {
+        partition = env->xregs[base + 1];
+        vp = env->xregs[base + 2];
+        reg = env->xregs[base + 3];
+        lo = env->xregs[base + 5];
+        hi = env->xregs[base + 6];
+    } else {
+        unsigned len = (control & 0xffff) == 0x50 ? 20 : sizeof(in);
+        if (address_space_read(&address_space_memory, env->xregs[base + 1],
+                               MEMTXATTRS_UNSPECIFIED, in, len) != MEMTX_OK) {
+            goto done;
+        }
+        partition = ldq_le_p(in);
+        vp = ldl_le_p(in + 8);
+        reg = ldl_le_p(in + 16);
+        lo = ldq_le_p(in + 32);
+        hi = ldq_le_p(in + 40);
+    }
+    if (partition != UINT64_MAX ||
+        (vp != 0xfffffffe && vp != cpu->cpu_index)) {
+        goto done;
+    }
+    if ((control & 0xffff) == 0x51) {
+        if (hi != 0) {
+            goto done;
+        }
+        if (reg == 0x90002) {
+            qatomic_set(&vms->asb_hyperv_guest_id, lo);
+        } else if (reg == 0x90017) {
+            asb_refclock_now();
+            if (!asb_refclock_publish(lo, true)) {
+                goto done;
+            }
+            asb_gpu_clock_publish(runstate_is_running(), true);
+        } else if (vms->asb_hyperv_synic_probe &&
+                   ((reg >= 0xa0000 && reg <= 0xa0015) ||
+                    (reg >= 0xb0000 && reg <= 0xb0007))) {
+            if (!asb_synic_write(cpu, reg, lo)) {
+                goto done;
+            }
+        } else if (reg >= 0x210 && reg <= 0x214 &&
+                   vms->asb_hyperv_arm64_init_probe) {
+            cpu->accel->asb_hyperv_crash_params[reg - 0x210] = lo;
+        } else if (reg == 0x215 && vms->asb_hyperv_arm64_init_probe &&
+                   !(lo & ((UINT64_C(1) << 62) | ((UINT64_C(1) << 58) - 1)))) {
+            if (lo & (UINT64_C(1) << 63)) {
+                trace_hvf_gpupv_crash(cpu->cpu_index,
+                    cpu->accel->asb_hyperv_crash_params[0],
+                    cpu->accel->asb_hyperv_crash_params[1],
+                    cpu->accel->asb_hyperv_crash_params[2],
+                    cpu->accel->asb_hyperv_crash_params[3],
+                    cpu->accel->asb_hyperv_crash_params[4]);
+                asb_hyperv_trace_crash_memory(cpu);
+            }
+        } else if (reg == 0x90007 &&
+                   (lo <= 1 || lo == UINT64_C(0x8000000000000001))) {
+            /* Preserve Windows' observed version-1 finalization value.
+             * This is a discovery experiment, not CPU hotplug support. */
+            qatomic_set(&vms->asb_hyperv_cpu_management_version, lo);
+        } else if (reg == 0x90015 &&
+                   (vms->asb_hyperv_info_page_register_probe ||
+                    vms->asb_hyperv_arm64_init_probe)) {
+            /* Trace-based A/B experiment, not a complete page ABI. Windows
+             * supplied 0x4000d001 after a zero read with the corrected legacy
+             * return convention. Hypothesis: page GPA plus enable bit 0.
+             * Retain only the control value; do not invent page contents.
+             * Reject extra low bits and addresses outside writable guest memory. */
+            uint64_t page = lo & ~UINT64_C(0xfff);
+            if ((lo & 0xffe) ||
+                ((lo & 1) &&
+                 (!address_space_access_valid(&address_space_memory, page,
+                                               4096, false, MEMTXATTRS_UNSPECIFIED) ||
+                  !address_space_access_valid(&address_space_memory, page,
+                                               4096, true, MEMTXATTRS_UNSPECIFIED)))) {
+                goto done;
+            }
+            if (vms->asb_hyperv_arm64_init_probe && (lo & 1)) {
+                /* No deferred hypervisor TLB actions are queued. A newly
+                 * registered guest page must report no pending actions.
+                 * Keep the old registration unchanged on invalid memory. */
+                hwaddr translated, length = 4096;
+                MemoryRegion *mr;
+                uint8_t empty[4096] = {0};
+                WITH_RCU_READ_LOCK_GUARD() {
+                    mr = address_space_translate(&address_space_memory, page,
+                        &translated, &length, true, MEMTXATTRS_UNSPECIFIED);
+                    if (length < 4096 || !memory_region_is_ram(mr) ||
+                        memory_region_is_rom(mr) || memory_region_is_ram_device(mr)) {
+                        goto done;
+                    }
+                    if (address_space_write(&address_space_memory, page,
+                        MEMTXATTRS_UNSPECIFIED, empty, sizeof(empty)) != MEMTX_OK) {
+                        goto done;
+                    }
+                }
+            }
+            qatomic_set(&vms->asb_hyperv_info_page_register, lo);
+        } else if (reg == 0x90016 && vms->asb_hyperv_arm64_init_probe && lo <= 1) {
+            /* Microsoft mu_msvm names this per-VP TLBI control. Architectural
+             * TLBI instructions still execute in HVF; there is no deferred
+             * flush producer or extra TLB acceleration advertised here. */
+            cpu->accel->asb_hyperv_tlbi_control = lo;
+        } else if (reg == 0x40400 && vms->asb_hyperv_arm64_init_probe &&
+                   !(lo & 0x7ff)) {
+            /* Only register a 2 KiB-aligned guest callback VA. Do not change
+             * VBAR_EL1. No synthetic exceptions are generated by this lab. */
+            cpu->accel->asb_hyperv_synthetic_vector = lo;
+        } else {
+            goto done;
+        }
+    } else {
+        if (!asb_hyperv_read_register(cpu, vms, reg, &lo, &hi)) {
+            goto done;
+        }
+        if (fast) {
+            /* Legacy HVC #1 returns a single VP register in X15:X16.
+             * Microsoft's Linux 6.6 hv_hvc.S consumes those registers.
+             * The SMCCC variant uses X6:X7 (Linux hv_core.c). Set input
+             * values remain at base+5/base+6 for either convention. */
+            unsigned result_reg = immediate == 1 ? 15 : 6;
+            env->xregs[result_reg] = lo;
+            env->xregs[result_reg + 1] = hi;
+        } else {
+            stq_le_p(out, lo);
+            stq_le_p(out + 8, hi);
+            if (address_space_write(&address_space_memory, env->xregs[base + 2],
+                                    MEMTXATTRS_UNSPECIFIED, out, sizeof(out)) != MEMTX_OK) {
+                goto done;
+            }
+        }
+    }
+    status = UINT64_C(1) << 32; /* Success, one completed repetition. */
+done:
+    trace_hvf_gpupv_hypercall(control, reg, lo, hi, status);
+    env->xregs[0] = status;
+    return true;
 }
 
 static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
@@ -2498,6 +3029,11 @@ static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
         break;
     case EC_AA64_HVC:
         cpu_synchronize_state(cpu);
+        trace_hvf_gpupv_hvc(env->pc, env->xregs[0], env->xregs[1],
+                           env->xregs[2], env->xregs[3], env->xregs[4]);
+        if (asb_hyperv_hvc(cpu, env, syndrome & 0xffff)) {
+            break; /* HVC exits already point at the following instruction. */
+        }
         if (arm_cpu->psci_conduit == QEMU_PSCI_CONDUIT_HVC) {
             /* Do NOT advance $pc for HVC */
             if (!hvf_handle_psci_call(cpu, &ret)) {
@@ -2611,6 +3147,14 @@ int hvf_arch_vcpu_exec(CPUState *cpu)
     flush_cpu_state(cpu);
 
     do {
+        /* A kick can arrive while we are handling an HVC or MMIO exit,
+         * outside hv_vcpu_run(). Do not rely on a later CANCELED exit to
+         * drain queued work: a one-shot synthetic timer may be its only
+         * producer. Return to qemu_process_cpu_events() before re-entry. */
+        if (cpu->stop || qatomic_read(&cpu->exit_request) ||
+            !cpu_work_list_empty(cpu)) {
+            return EXCP_INTERRUPT;
+        }
         if (!(cpu->singlestep_flags & SSTEP_NOIRQ) &&
             hvf_inject_interrupts(cpu)) {
             return EXCP_INTERRUPT;
@@ -2638,10 +3182,14 @@ int hvf_arch_vcpu_exec(CPUState *cpu)
 
 static const VMStateDescription vmstate_hvf_vtimer = {
     .name = "hvf-vtimer",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT64(vtimer_val, HVFVTimer),
+        VMSTATE_UINT64_V(reference_control, HVFVTimer, 2),
+        VMSTATE_UINT64_V(reference_scale, HVFVTimer, 2),
+        VMSTATE_UINT64_V(reference_offset, HVFVTimer, 2),
+        VMSTATE_UINT32_V(reference_sequence, HVFVTimer, 2),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -2654,6 +3202,10 @@ static void hvf_vm_state_change(void *opaque, bool running, RunState state)
         /* Update vtimer offset on all CPUs */
         hvf_state->vtimer_offset = mach_absolute_time() - s->vtimer_val;
         cpu_synchronize_all_states();
+
+        uint64_t previous_scale = vtimer.reference_scale;
+        asb_refclock_resume();
+        asb_gpu_clock_publish(true, previous_scale != vtimer.reference_scale);
 
         /*
          * After migration restore (or any resume), the wfi_timer is not
@@ -2695,14 +3247,61 @@ static void hvf_vm_state_change(void *opaque, bool running, RunState state)
             }
         }
     } else {
+        asb_gpu_clock_publish(false, false);
+        asb_refclock_invalidate();
         /* Remember vtimer value on every pause */
         s->vtimer_val = hvf_vtimer_val_raw();
     }
 }
 
+static void asb_hyperv_system_reset(void *opaque)
+{
+    Object *machine = OBJECT(qdev_get_machine());
+    CPUState *cpu;
+    if (!object_dynamic_cast(machine, TYPE_VIRT_MACHINE)) {
+        return;
+    }
+    VirtMachineState *vms = VIRT_MACHINE(machine);
+    asb_refclock_invalidate();
+    vtimer.reference_control = 0;
+    vtimer.reference_scale = 0;
+    vtimer.reference_offset = 0;
+    vtimer.reference_sequence = 0;
+    if (vms->asb_hyperv_synic_probe) {
+        asb_synic_reset(vms);
+    }
+    qatomic_set(&vms->asb_hyperv_guest_id, 0);
+    qatomic_set(&vms->asb_hyperv_cpu_management_version, 0);
+    qatomic_set(&vms->asb_hyperv_info_page_register, 0);
+    CPU_FOREACH(cpu) {
+        if (cpu->accel) {
+            cpu->accel->asb_hyperv_tlbi_control = 0;
+            cpu->accel->asb_hyperv_synthetic_vector = 0;
+            memset(cpu->accel->asb_hyperv_crash_params, 0,
+                   sizeof(cpu->accel->asb_hyperv_crash_params));
+        }
+    }
+    asb_gpu_clock_publish(runstate_is_running(), true);
+    trace_hvf_gpupv_reset();
+}
+
 int hvf_arch_init(void)
 {
+    Object *machine = OBJECT(qdev_get_machine());
+    if (object_dynamic_cast(machine, TYPE_VIRT_MACHINE)) {
+        VIRT_MACHINE(machine)->asb_synic_init = asb_synic_init;
+    }
+    qemu_register_reset(asb_hyperv_system_reset, NULL);
     hvf_state->vtimer_offset = mach_absolute_time();
+    if (mach_timebase_info(&asb_gpu_clock_timebase) == KERN_SUCCESS &&
+        asb_gpu_clock_timebase.numer) {
+        uint64_t rate = UINT64_C(1000000000) * asb_gpu_clock_timebase.denom;
+        uint32_t scale = asb_gpu_clock_timebase.numer;
+        if (!(rate % scale) && rate / scale && rate / scale <= UINT32_MAX) {
+            asb_gpu_clock_frequency = rate / scale;
+            asb_gpupv_set_clock_source(asb_gpu_clock_snapshot);
+        }
+    }
     vmstate_register(NULL, 0, &vmstate_hvf_vtimer, &vtimer);
     qemu_add_vm_change_state_handler(hvf_vm_state_change, &vtimer);
 

@@ -13,10 +13,13 @@
 #include "qapi/error.h"
 #include "system/address-spaces.h"
 #include "system/memory.h"
+#include "system/memory_cached.h"
 #include "exec/target_page.h"
 #include "exec/cpu-common.h"
-#include "linux/kvm.h"
 #include "system/kvm.h"
+#ifdef __linux__
+#include "linux/kvm.h"
+#endif
 #include "system/physmem.h"
 #include "qemu/bitops.h"
 #include "qemu/error-report.h"
@@ -40,6 +43,10 @@ struct SynICState {
     MemoryRegion event_page_mr;
     struct hyperv_message_page *msg_page;
     struct hyperv_event_flags_page *event_page;
+    MemoryRegionCache msg_cache;
+    MemoryRegionCache event_cache;
+    uint8_t msg_backing[4096];
+    uint8_t event_backing[4096];
 
     QemuMutex sint_routes_mutex;
     QLIST_HEAD(, HvSintRoute) sint_routes;
@@ -49,6 +56,12 @@ struct SynICState {
 OBJECT_DECLARE_SIMPLE_TYPE(SynICState, SYNIC)
 
 static bool synic_enabled;
+static HvSintIrqHandler userspace_sint_irq;
+
+void hyperv_set_sint_irq_handler(HvSintIrqHandler handler)
+{
+    userspace_sint_irq = handler;
+}
 
 bool hyperv_is_synic_enabled(void)
 {
@@ -65,11 +78,57 @@ bool hyperv_is_synic_present(CPUState *cs)
     return get_synic(cs);
 }
 
+static hwaddr synic_userspace_page(MemoryRegionCache *cache,
+                                  MemoryRegion *page_mr, uint8_t *backing,
+                                  void **page, hwaddr address)
+{
+    void *logical = memory_region_get_ram_ptr(page_mr);
+
+    /* Keep the logical overlay independent of the RAM it temporarily covers.
+     * In particular, a first mapping must expose the reset-zeroed SynIC page,
+     * not stale pool bytes that look like messages or event flags. */
+    if (cache->mrs.mr && cache->ptr) {
+        memcpy(logical, cache->ptr, 4096);
+        memcpy(cache->ptr, backing, 4096);
+        address_space_cache_invalidate(cache, 0, 4096);
+    }
+    address_space_cache_destroy(cache);
+    *page = logical;
+    if (address) {
+        int64_t length = address_space_cache_init(cache,
+            &address_space_memory, address, 4096, true);
+        if (length < 4096 || !cache->ptr) {
+            address_space_cache_destroy(cache);
+            return 0;
+        }
+        memcpy(backing, cache->ptr, 4096);
+        memcpy(cache->ptr, logical, 4096);
+        address_space_cache_invalidate(cache, 0, 4096);
+        *page = cache->ptr;
+    }
+    return address;
+}
+
 static void synic_update(SynICState *synic, bool sctl_enable,
                          hwaddr msg_page_addr, hwaddr event_page_addr)
 {
 
     synic->sctl_enabled = sctl_enable;
+    if (userspace_sint_irq) {
+        /* HVF maps host-sized pages (16 KiB on Apple Silicon). SynIC's 4 KiB
+         * pages must use guest RAM in place, without splitting HVF mappings. */
+        if (synic->msg_page_addr != msg_page_addr) {
+            synic->msg_page_addr = synic_userspace_page(&synic->msg_cache,
+                &synic->msg_page_mr, synic->msg_backing,
+                (void **)&synic->msg_page, msg_page_addr);
+        }
+        if (synic->event_page_addr != event_page_addr) {
+            synic->event_page_addr = synic_userspace_page(&synic->event_cache,
+                &synic->event_page_mr, synic->event_backing,
+                (void **)&synic->event_page, event_page_addr);
+        }
+        return;
+    }
     if (synic->msg_page_addr != msg_page_addr) {
         if (synic->msg_page_addr) {
             memory_region_del_subregion(get_system_memory(),
@@ -106,6 +165,19 @@ void hyperv_synic_update(CPUState *cs, bool sctl_enable,
     synic_update(synic, sctl_enable, msg_page_addr, event_page_addr);
 }
 
+static void synic_page_dirty(SynICState *synic, bool event)
+{
+    if (userspace_sint_irq) {
+        MemoryRegionCache *cache = event ? &synic->event_cache : &synic->msg_cache;
+        if (cache->mrs.mr) {
+            address_space_cache_invalidate(cache, 0, 4096);
+        }
+    } else {
+        memory_region_set_dirty(event ? &synic->event_page_mr :
+                                        &synic->msg_page_mr, 0, 4096);
+    }
+}
+
 static void synic_realize(DeviceState *dev, Error **errp)
 {
     Object *obj = OBJECT(dev);
@@ -124,6 +196,8 @@ static void synic_realize(DeviceState *dev, Error **errp)
                            sizeof(*synic->event_page), &error_abort);
     synic->msg_page = memory_region_get_ram_ptr(&synic->msg_page_mr);
     synic->event_page = memory_region_get_ram_ptr(&synic->event_page_mr);
+    address_space_cache_init_empty(&synic->msg_cache);
+    address_space_cache_init_empty(&synic->event_cache);
     qemu_mutex_init(&synic->sint_routes_mutex);
     QLIST_INIT(&synic->sint_routes);
 
@@ -136,6 +210,8 @@ static void synic_reset(DeviceState *dev)
     SynICState *synic = SYNIC(dev);
     memset(synic->msg_page, 0, sizeof(*synic->msg_page));
     memset(synic->event_page, 0, sizeof(*synic->event_page));
+    synic_page_dirty(synic, false);
+    synic_page_dirty(synic, true);
     synic_update(synic, false, 0, 0);
     assert(QLIST_EMPTY(&synic->sint_routes));
 }
@@ -292,7 +368,7 @@ static void cpu_post_msg(CPUState *cs, run_on_cpu_data data)
         staged_msg->status = hyperv_sint_route_set_sint(sint_route);
     }
 
-    memory_region_set_dirty(&synic->msg_page_mr, 0, sizeof(*synic->msg_page));
+    synic_page_dirty(synic, false);
 
 posted:
     qatomic_set(&staged_msg->state, HV_STAGED_MSG_POSTED);
@@ -305,6 +381,34 @@ posted:
         aio_bh_schedule_oneshot(qemu_get_aio_context(), sint_msg_bh,
                                 sint_route);
     }
+}
+
+int hyperv_synic_post_message(CPUState *cs, uint32_t sint,
+                              const struct hyperv_message *msg)
+{
+    SynICState *synic = get_synic(cs);
+    struct hyperv_message *dst;
+    int ret;
+
+    if (!synic || !synic->sctl_enabled || !synic->msg_page_addr ||
+        sint >= HV_SINT_COUNT) {
+        return -ENXIO;
+    }
+    dst = &synic->msg_page->slot[sint];
+    if (qatomic_read(&dst->header.message_type) != HV_MESSAGE_NONE) {
+        dst->header.message_flags |= HV_MESSAGE_FLAG_PENDING;
+        ret = -EAGAIN;
+    } else {
+        /* Publish type last, after all payload/header bytes are visible. */
+        memcpy((uint8_t *)dst + sizeof(uint32_t),
+               (const uint8_t *)msg + sizeof(uint32_t),
+               sizeof(*dst) - sizeof(uint32_t));
+        smp_wmb();
+        qatomic_set(&dst->header.message_type, msg->header.message_type);
+        ret = userspace_sint_irq ? userspace_sint_irq(cs, sint) : -ENOSYS;
+    }
+    synic_page_dirty(synic, false);
+    return ret;
 }
 
 /*
@@ -357,7 +461,7 @@ int hyperv_set_event_flag(HvSintRoute *sint_route, unsigned eventno)
     unsigned long *flags, set_mask;
     unsigned set_idx;
 
-    if (eventno > HV_EVENT_FLAGS_COUNT) {
+    if (eventno >= HV_EVENT_FLAGS_COUNT) {
         return -EINVAL;
     }
     if (!synic->sctl_enabled || !synic->event_page_addr) {
@@ -369,8 +473,7 @@ int hyperv_set_event_flag(HvSintRoute *sint_route, unsigned eventno)
     flags = synic->event_page->slot[sint_route->sint].flags;
 
     if ((qatomic_fetch_or(&flags[set_idx], set_mask) & set_mask) != set_mask) {
-        memory_region_set_dirty(&synic->event_page_mr, 0,
-                                sizeof(*synic->event_page));
+        synic_page_dirty(synic, true);
         ret = hyperv_sint_route_set_sint(sint_route);
     } else {
         ret = 0;
@@ -378,6 +481,7 @@ int hyperv_set_event_flag(HvSintRoute *sint_route, unsigned eventno)
     return ret;
 }
 
+#ifdef __linux__
 static int kvm_irqchip_add_hv_sint_route(KVMState *s, uint32_t vcpu, uint32_t sint)
 {
     struct kvm_irq_routing_entry kroute = {};
@@ -402,17 +506,24 @@ static int kvm_irqchip_add_hv_sint_route(KVMState *s, uint32_t vcpu, uint32_t si
 
     return virq;
 }
+#endif
 
 HvSintRoute *hyperv_sint_route_new(uint32_t vp_index, uint32_t sint,
                                    HvSintMsgCb cb, void *cb_data)
 {
     HvSintRoute *sint_route = NULL;
     EventNotifier *ack_notifier = NULL;
-    int r, gsi;
+    int r;
+#ifdef __linux__
+    int gsi;
+#endif
     CPUState *cs;
     SynICState *synic;
     bool ack_event_initialized = false;
 
+    if (sint >= HV_SINT_COUNT) {
+        return NULL;
+    }
     cs = hyperv_find_vcpu(vp_index);
     if (!cs) {
         return NULL;
@@ -454,6 +565,11 @@ HvSintRoute *hyperv_sint_route_new(uint32_t vp_index, uint32_t sint,
         goto cleanup;
     }
 
+    if (userspace_sint_irq) {
+        goto cleanup;
+    }
+
+#ifdef __linux__
     /* We need to setup a GSI for this SintRoute */
     r = event_notifier_init(&sint_route->sint_set_notifier, false);
     if (r < 0) {
@@ -472,17 +588,22 @@ HvSintRoute *hyperv_sint_route_new(uint32_t vp_index, uint32_t sint,
         goto cleanup_err_irqfd;
     }
     sint_route->gsi = gsi;
+#else
+    goto cleanup_err_sint;
+#endif
 cleanup:
     qemu_mutex_lock(&synic->sint_routes_mutex);
     QLIST_INSERT_HEAD(&synic->sint_routes, sint_route, link);
     qemu_mutex_unlock(&synic->sint_routes_mutex);
     return sint_route;
 
+#ifdef __linux__
 cleanup_err_irqfd:
     kvm_irqchip_release_virq(kvm_state, gsi);
 
 cleanup_err_sint_notifier:
     event_notifier_cleanup(&sint_route->sint_set_notifier);
+#endif
 
 cleanup_err_sint:
     if (ack_notifier) {
@@ -522,6 +643,7 @@ void hyperv_sint_route_unref(HvSintRoute *sint_route)
     QLIST_REMOVE(sint_route, link);
     qemu_mutex_unlock(&synic->sint_routes_mutex);
 
+#ifdef __linux__
     if (sint_route->gsi) {
         kvm_irqchip_remove_irqfd_notifier_gsi(kvm_state,
                                               &sint_route->sint_set_notifier,
@@ -529,6 +651,7 @@ void hyperv_sint_route_unref(HvSintRoute *sint_route)
         kvm_irqchip_release_virq(kvm_state, sint_route->gsi);
         event_notifier_cleanup(&sint_route->sint_set_notifier);
     }
+#endif
 
     if (sint_route->staged_msg) {
         event_notifier_set_handler(&sint_route->sint_ack_notifier, NULL);
@@ -540,11 +663,50 @@ void hyperv_sint_route_unref(HvSintRoute *sint_route)
 
 int hyperv_sint_route_set_sint(HvSintRoute *sint_route)
 {
+    if (userspace_sint_irq) {
+        return userspace_sint_irq(sint_route->synic->cs, sint_route->sint);
+    }
     if (!sint_route->gsi) {
         return 0;
     }
 
     return event_notifier_set(&sint_route->sint_set_notifier);
+}
+
+void hyperv_synic_eom(CPUState *cs)
+{
+    SynICState *synic = get_synic(cs);
+    HvSintRoute *route;
+    if (!synic) {
+        return;
+    }
+    QEMU_LOCK_GUARD(&synic->sint_routes_mutex);
+    QLIST_FOREACH(route, &synic->sint_routes, link) {
+        if (route->staged_msg &&
+            qatomic_read(&route->staged_msg->state) == HV_STAGED_MSG_POSTED) {
+            event_notifier_set(&route->sint_ack_notifier);
+        }
+    }
+}
+
+bool hyperv_synic_sint_pending(CPUState *cs, uint32_t sint)
+{
+    SynICState *synic = get_synic(cs);
+    if (!synic || sint >= HV_SINT_COUNT) {
+        return false;
+    }
+    if (synic->msg_page_addr &&
+        qatomic_read(&synic->msg_page->slot[sint].header.message_type)) {
+        return true;
+    }
+    if (synic->event_page_addr) {
+        for (unsigned i = 0; i < ARRAY_SIZE(synic->event_page->slot[sint].flags); i++) {
+            if (qatomic_read(&synic->event_page->slot[sint].flags[i])) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 typedef struct MsgHandler {
@@ -560,6 +722,8 @@ typedef struct EventFlagHandler {
     QLIST_ENTRY(EventFlagHandler) link;
     uint32_t conn_id;
     EventNotifier *notifier;
+    HvEventFlagHandler handler;
+    void *opaque;
 } EventFlagHandler;
 
 static QLIST_HEAD(, MsgHandler) msg_handlers;
@@ -606,12 +770,30 @@ int hyperv_set_msg_handler(uint32_t conn_id, HvMsgHandler handler, void *data)
     return ret;
 }
 
+uint16_t hyperv_hcall_post_message_data(const struct hyperv_post_message_input *msg)
+{
+    uint16_t ret = HV_STATUS_INVALID_CONNECTION_ID;
+    MsgHandler *mh;
+
+    if (msg->payload_size > sizeof(msg->payload)) {
+        return HV_STATUS_INVALID_HYPERCALL_INPUT;
+    }
+    WITH_RCU_READ_LOCK_GUARD() {
+        QLIST_FOREACH_RCU(mh, &msg_handlers, link) {
+            if (mh->conn_id == (msg->connection_id & HV_CONNECTION_ID_MASK)) {
+                ret = mh->handler(msg, mh->data);
+                break;
+            }
+        }
+    }
+    return ret;
+}
+
 uint16_t hyperv_hcall_post_message(uint64_t param, bool fast)
 {
     uint16_t ret;
     hwaddr len;
     struct hyperv_post_message_input *msg;
-    MsgHandler *mh;
 
     if (fast) {
         return HV_STATUS_INVALID_HYPERCALL_CODE;
@@ -622,31 +804,21 @@ uint16_t hyperv_hcall_post_message(uint64_t param, bool fast)
 
     len = sizeof(*msg);
     msg = physical_memory_map(param, &len, 0);
-    if (len < sizeof(*msg)) {
+    if (!msg || len < sizeof(*msg)) {
         ret = HV_STATUS_INSUFFICIENT_MEMORY;
         goto unmap;
     }
-    if (msg->payload_size > sizeof(msg->payload)) {
-        ret = HV_STATUS_INVALID_HYPERCALL_INPUT;
-        goto unmap;
-    }
-
-    ret = HV_STATUS_INVALID_CONNECTION_ID;
-    WITH_RCU_READ_LOCK_GUARD() {
-        QLIST_FOREACH_RCU(mh, &msg_handlers, link) {
-            if (mh->conn_id == (msg->connection_id & HV_CONNECTION_ID_MASK)) {
-                ret = mh->handler(msg, mh->data);
-                break;
-            }
-        }
-    }
+    ret = hyperv_hcall_post_message_data(msg);
 
 unmap:
-    physical_memory_unmap(msg, len, 0, 0);
+    if (msg) {
+        physical_memory_unmap(msg, len, 0, 0);
+    }
     return ret;
 }
 
-static int set_event_flag_handler(uint32_t conn_id, EventNotifier *notifier)
+static int set_event_flag_handler(uint32_t conn_id, EventNotifier *notifier,
+                                 HvEventFlagHandler callback, void *opaque)
 {
     int ret;
     EventFlagHandler *handler;
@@ -669,6 +841,8 @@ static int set_event_flag_handler(uint32_t conn_id, EventNotifier *notifier)
         handler = g_new(EventFlagHandler, 1);
         handler->conn_id = conn_id;
         handler->notifier = notifier;
+        handler->handler = callback;
+        handler->opaque = opaque;
         QLIST_INSERT_HEAD_RCU(&event_flag_handlers, handler, link);
         ret = 0;
     } else {
@@ -678,10 +852,19 @@ static int set_event_flag_handler(uint32_t conn_id, EventNotifier *notifier)
     return ret;
 }
 
+#ifdef __linux__
 static bool process_event_flags_userspace;
+#endif
 
 int hyperv_set_event_flag_handler(uint32_t conn_id, EventNotifier *notifier)
 {
+    return hyperv_set_event_flag_handler_full(conn_id, notifier, NULL, NULL);
+}
+
+int hyperv_set_event_flag_handler_full(uint32_t conn_id, EventNotifier *notifier,
+                                     HvEventFlagHandler handler, void *opaque)
+{
+#ifdef __linux__
     if (!process_event_flags_userspace &&
         !kvm_check_extension(kvm_state, KVM_CAP_HYPERV_EVENTFD)) {
         process_event_flags_userspace = true;
@@ -699,7 +882,8 @@ int hyperv_set_event_flag_handler(uint32_t conn_id, EventNotifier *notifier)
 
         return kvm_vm_ioctl(kvm_state, KVM_HYPERV_EVENTFD, &hvevfd);
     }
-    return set_event_flag_handler(conn_id, notifier);
+#endif
+    return set_event_flag_handler(conn_id, notifier, handler, opaque);
 }
 
 uint16_t hyperv_hcall_signal_event(uint64_t param, bool fast)
@@ -716,7 +900,9 @@ uint16_t hyperv_hcall_signal_event(uint64_t param, bool fast)
 
         param = address_space_ldq_le(&address_space_memory, addr,
                                      MEMTXATTRS_UNSPECIFIED, &result);
-        assert(result == MEMTX_OK);
+        if (result != MEMTX_OK) {
+            return HV_STATUS_INVALID_PARAMETER;
+        }
     }
 
     /*
@@ -735,7 +921,11 @@ uint16_t hyperv_hcall_signal_event(uint64_t param, bool fast)
     RCU_READ_LOCK_GUARD();
     QLIST_FOREACH_RCU(handler, &event_flag_handlers, link) {
         if (handler->conn_id == param) {
-            event_notifier_set(handler->notifier);
+            if (handler->handler && bql_locked()) {
+                handler->handler(handler->opaque);
+            } else {
+                event_notifier_set(handler->notifier);
+            }
             return 0;
         }
     }

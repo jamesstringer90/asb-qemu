@@ -1,0 +1,99 @@
+/* Private resource/allocation description shared by the PV endpoint and UMD.
+ * Fixed-width little-endian fields; no host or guest pointers. Metadata does
+ * not allocate storage. resource_key is filled only by actual allocation. */
+#pragma once
+#include <stdint.h>
+#define ASB_STANDARD_SURFACE_MAGIC UINT64_C(0x31525553425341)
+#define ASB_STANDARD_SURFACE_VERSION 1u
+#define ASB_STANDARD_SURFACE_MAX_BYTES (UINT64_C(256) * 1024 * 1024)
+#define ASB_SURFACE_EXISTING_SYSMEM 1u
+#define ASB_SURFACE_SIMULTANEOUS_ACCESS 2u
+/* Request-only flag. The key/slot/epoch identify reserved storage, not a
+ * published allocation. CreateAllocation consumes it and clears this flag. */
+#define ASB_SURFACE_RESERVED UINT32_C(0x80000000)
+#define ASB_SURFACE_KIND_BUFFER 3u
+#define ASB_SURFACE_KIND_STAGING 4u
+#define ASB_SURFACE_POOL_FEATURE_BUFFERS 1u
+#define ASB_SURFACE_POOL_FEATURE_ADMISSION 2u
+#define ASB_SURFACE_POOL_FEATURE_NATIVE_LEASES 4u
+#define ASB_SURFACE_POOL_FEATURE_BGRX_PRIMARY 8u
+#define ASB_SURFACE_POOL_FEATURE_RG_SHARED 16u
+#define ASB_SURFACE_POOL_FEATURE_CLOCK_CONTROL 32u
+#define ASB_SURFACE_POOL_FEATURE_DYNAMIC_MEMORY_BUDGET 64u
+#define ASB_SURFACE_POOL_FEATURE_BUDGET_CHANGE 128u
+static inline uint32_t asb_surface_format_bytes(uint32_t format)
+{
+    switch (format) {
+    case 61:
+        return 1;
+    case 49:
+        return 2;
+    case 28:
+    case 87:
+    case 88:
+        return 4;
+    default:
+        return 0;
+    }
+}
+/* A native import pins storage independently of Windows allocation handles.
+ * The upper word is the allocation key, preventing ABA on a recycled slot.
+ * The lower word combines a closed bit with a native import reference count.
+ * Closing forbids new imports; existing pins survive device/process teardown. */
+#define ASB_SURFACE_LEASE_CLOSED UINT64_C(0x80000000)
+#define ASB_SURFACE_LEASE_COUNT UINT64_C(0x7fffffff)
+#define ASB_SURFACE_POOL_MAGIC UINT64_C(0x314c4f4f50425341)
+/* Default aperture backing. The published header carries the actual capacity;
+ * QEMU's x-surface-pool-size property may select a different startup size. */
+#define ASB_SURFACE_POOL_BYTES (UINT64_C(2048) * 1024 * 1024)
+#define ASB_SURFACE_POOL_DATA 0x40000u
+#define ASB_SURFACE_POOL_SLOTS 1024u
+#define ASB_PROCESS_POOL_MAGIC UINT64_C(0x31534f5250425341)
+#define ASB_PROCESS_POOL_OFFSET 0x21000u
+#define ASB_PROCESS_POOL_SLOTS 2048u
+typedef struct AsbStandardSurface {
+    uint64_t magic;
+    uint32_t version, kind;
+    uint32_t width, height, format, row_pitch;
+    uint64_t bytes, resource_key;
+    uint32_t flags, slot;
+    uint64_t epoch;
+} AsbStandardSurface;
+typedef struct AsbSurfacePoolHeader {
+    uint64_t magic, epoch, bytes;
+    uint32_t version, slots;
+    uint64_t process_magic;
+    uint32_t process_offset, process_slots;
+    uint32_t features;
+    uint8_t reserved[12];
+} AsbSurfacePoolHeader;
+typedef struct AsbSurfacePoolEntry {
+    AsbStandardSurface surface;
+    uint64_t offset;
+    uint64_t native_lease;
+    uint8_t reserved[48];
+} AsbSurfacePoolEntry;
+/* Host-published process lifetime, independent of any user RPC connection.
+ * key is published last and cleared first. It is never reused within an epoch. */
+typedef struct AsbGpuProcessSlot {
+    uint64_t key, process_id;
+    uint32_t flags, reserved;
+    uint64_t padding;
+} AsbGpuProcessSlot;
+#ifdef __cplusplus
+static_assert(sizeof(AsbStandardSurface) == 64, "standard surface ABI");
+static_assert(sizeof(AsbSurfacePoolHeader) == 64 && sizeof(AsbSurfacePoolEntry) == 128,
+              "surface pool ABI");
+static_assert(sizeof(AsbGpuProcessSlot) == 32 &&
+                  ASB_PROCESS_POOL_OFFSET >= 64 + ASB_SURFACE_POOL_SLOTS * 128 &&
+                  ASB_PROCESS_POOL_OFFSET + ASB_PROCESS_POOL_SLOTS * 32 <= ASB_SURFACE_POOL_DATA,
+              "process pool bounds");
+#else
+_Static_assert(sizeof(AsbStandardSurface) == 64, "standard surface ABI");
+_Static_assert(sizeof(AsbSurfacePoolHeader) == 64 && sizeof(AsbSurfacePoolEntry) == 128,
+               "surface pool ABI");
+_Static_assert(sizeof(AsbGpuProcessSlot) == 32 &&
+                   ASB_PROCESS_POOL_OFFSET >= 64 + ASB_SURFACE_POOL_SLOTS * 128 &&
+                   ASB_PROCESS_POOL_OFFSET + ASB_PROCESS_POOL_SLOTS * 32 <= ASB_SURFACE_POOL_DATA,
+               "process pool bounds");
+#endif

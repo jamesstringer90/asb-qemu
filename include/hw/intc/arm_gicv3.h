@@ -29,4 +29,7 @@ struct ARMGICv3Class {
     DeviceRealize parent_realize;
 };
 
+/* Userspace hypervisor delivery of a private interrupt to one VP. */
+void arm_gicv3_inject_private(GICv3State *s, unsigned cpu, unsigned intid);
+
 #endif

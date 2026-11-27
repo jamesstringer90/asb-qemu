@@ -41,6 +41,7 @@
 #include "hw/core/boards.h"
 #include "system/xen.h"
 #include "system/kvm.h"
+#include "system/hvf.h"
 #include "system/tcg.h"
 #include "system/qtest.h"
 #include "system/physmem.h"
@@ -2146,6 +2147,15 @@ static void dirty_memory_extend(ram_addr_t new_ram_size)
     ram_list.num_dirty_blocks = new_num_blocks;
 }
 
+static void ram_block_free_anonymous(RAMBlock *block)
+{
+    if (block->flags & RAM_HVF_ALLOCATED) {
+        hvf_anon_ram_free(block->host, block->max_length);
+        return;
+    }
+    qemu_anon_ram_free(block->host, block->max_length);
+}
+
 static void ram_block_add(RAMBlock *new_block, Error **errp)
 {
     const bool noreserve = qemu_ram_is_noreserve(new_block);
@@ -2169,9 +2179,21 @@ static void ram_block_add(RAMBlock *new_block, Error **errp)
                 return;
             }
         } else {
-            new_block->host = qemu_anon_ram_alloc(new_block->max_length,
-                                                  &new_block->mr->align,
-                                                  shared, noreserve);
+            if (hvf_enabled() && hvf_anon_ram_supported() && !shared &&
+                !(new_block->flags & RAM_RESIZEABLE) &&
+                new_block->mr->align <= qemu_real_host_page_size()) {
+                new_block->host = hvf_anon_ram_alloc(new_block->max_length,
+                                                    errp);
+                if (!new_block->host) {
+                    qemu_mutex_unlock_ramlist();
+                    return;
+                }
+                new_block->mr->align = qemu_real_host_page_size();
+                new_block->flags |= RAM_HVF_ALLOCATED;
+            } else {
+                new_block->host = qemu_anon_ram_alloc(new_block->max_length,
+                    &new_block->mr->align, shared, noreserve);
+            }
             if (!new_block->host) {
                 error_setg_errno(errp, errno,
                                  "cannot set up guest memory '%s'",
@@ -2289,7 +2311,7 @@ static void ram_block_add(RAMBlock *new_block, Error **errp)
 
 out_free:
     if (free_on_error) {
-        qemu_anon_ram_free(new_block->host, new_block->max_length);
+        ram_block_free_anonymous(new_block);
         new_block->host = NULL;
     }
 }
@@ -2578,7 +2600,7 @@ static void reclaim_ramblock(RAMBlock *block)
         close(block->fd);
 #endif
     } else {
-        qemu_anon_ram_free(block->host, block->max_length);
+        ram_block_free_anonymous(block);
     }
 
     if (block->guest_memfd >= 0) {
@@ -2672,7 +2694,7 @@ void qemu_ram_remap(ram_addr_t addr)
                      * to recover the memory in all cases.
                      * So don't take the risk of using only mmap and fail now.
                      */
-                    if (block->fd >= 0) {
+                    if (block->fd >= 0 || (block->flags & RAM_HVF_ALLOCATED)) {
                         error_report("Could not remap RAM %s:%" PRIx64 "+%"
                                      PRIx64 " +%zx", block->idstr, offset,
                                      block->fd_offset, page_size);

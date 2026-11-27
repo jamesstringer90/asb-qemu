@@ -37,6 +37,9 @@ extern bool hvf_nested_virt;
 #endif /* !CONFIG_HVF_IS_POSSIBLE */
 
 void hvf_nested_virt_enable(bool nested_virt);
+bool hvf_anon_ram_supported(void);
+void *hvf_anon_ram_alloc(size_t size, Error **errp);
+void hvf_anon_ram_free(void *memory, size_t size);
 
 #define TYPE_HVF_ACCEL ACCEL_CLASS_NAME("hvf")
 

@@ -14,3 +14,19 @@ hvf_emu_reginfo_write(const char *cpname, const char *regname, uint64_t val) "[%
 hvf_emu_reginfo_read(const char *cpname, const char *regname, uint64_t val) "[%s] read from %s [val=0x%016"PRIx64"]"
 hvf_illegal_guest_state(void) "HV_ILLEGAL_GUEST_STATE"
 hvf_kick_vcpu_thread(unsigned cpuidx, bool stop) "cpu:%u stop:%u"
+hvf_gpupv_hvc(uint64_t pc, uint64_t function, uint64_t control, uint64_t input, uint64_t output, uint64_t reg) "pc=0x%"PRIx64" function=0x%"PRIx64" control=0x%"PRIx64" input=0x%"PRIx64" output=0x%"PRIx64" reg=0x%"PRIx64
+hvf_gpupv_hypercall(uint64_t control, uint32_t reg, uint64_t lo, uint64_t hi, uint64_t status) "control=0x%"PRIx64" reg=0x%x lo=0x%"PRIx64" hi=0x%"PRIx64" status=0x%"PRIx64
+hvf_gpupv_reset(void) "cleared ARM64 Hyper-V partition and VP state"
+hvf_gpupv_crash(unsigned cpu, uint64_t p0, uint64_t p1, uint64_t p2, uint64_t p3, uint64_t p4) "cpu=%u p0=0x%"PRIx64" p1=0x%"PRIx64" p2=0x%"PRIx64" p3=0x%"PRIx64" p4=0x%"PRIx64
+hvf_gpupv_crash_exception(uint32_t code, uint64_t address, uint64_t access, uint64_t target) "code=0x%x address=0x%"PRIx64" access=0x%"PRIx64" target=0x%"PRIx64
+hvf_gpupv_crash_code(uint64_t address, const char *hex) "address=0x%"PRIx64" bytes=%s"
+hvf_gpupv_crash_image(uint64_t base, uint32_t size, uint64_t rva, const char *name) "base=0x%"PRIx64" size=0x%x fault_rva=0x%"PRIx64" export_name=%s"
+hvf_gpupv_synic_register(unsigned cpu, uint32_t reg, uint64_t value) "cpu=%u reg=0x%x value=0x%"PRIx64
+hvf_gpupv_synic_irq(unsigned cpu, unsigned sint, unsigned vector) "cpu=%u sint=%u intid=%u"
+hvf_gpupv_synic_native_irq(unsigned cpu, unsigned sint, unsigned vector, int result) "cpu=%u sint=%u intid=%u status=0x%x"
+hvf_gpupv_synic_gic(unsigned cpu, uint64_t enabled, uint64_t pending, uint64_t group) "cpu=%u enabled=0x%"PRIx64" pending=0x%"PRIx64" group=0x%"PRIx64
+hvf_gpupv_stimer_delivery(unsigned cpu, unsigned timer, unsigned sint, int result) "cpu=%u timer=%u sint=%u result=%d"
+hvf_gpupv_stimer_direct(unsigned cpu, unsigned timer, unsigned vector, int result) "cpu=%u timer=%u intid=%u result=%d"
+hvf_gpupv_native_irq_state(unsigned cpu, unsigned intid, int status, unsigned failures, uint64_t enabled, uint64_t group, uint64_t group_enable, uint64_t priority) "cpu=%u intid=%u status=0x%x failures=0x%x enabled=0x%"PRIx64" group=0x%"PRIx64" group_enable=0x%"PRIx64" priority=0x%"PRIx64
+hvf_gpupv_native_irq_masks(unsigned cpu, uint64_t pmr, uint64_t rpr, uint64_t cpsr, uint64_t pending) "cpu=%u pmr=0x%"PRIx64" rpr=0x%"PRIx64" cpsr=0x%"PRIx64" pending=0x%"PRIx64
+hvf_gpupv_synic_post(uint32_t connection, uint32_t type, uint32_t size, uint32_t padding, uint32_t command, uint16_t status) "connection=%u type=0x%x size=%u padding=0x%x command=%u status=0x%x"

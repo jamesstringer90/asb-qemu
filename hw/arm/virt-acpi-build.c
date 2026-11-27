@@ -38,6 +38,7 @@
 #include "hw/nvram/fw_cfg_acpi.h"
 #include "hw/acpi/bios-linker-loader.h"
 #include "hw/acpi/aml-build.h"
+#include "hw/hyperv/asb-gpupv.h"
 #include "hw/acpi/utils.h"
 #include "hw/acpi/pci.h"
 #include "hw/acpi/cxl.h"
@@ -1128,6 +1129,7 @@ static void build_fadt_rev6(GArray *table_data, BIOSLinker *linker,
     AcpiFadtData fadt = {
         .rev = 6,
         .minor_ver = 3,
+        .hypervisor_vendor_id = vms->asb_hyperv_probe ? "MsHyperV" : NULL,
         .flags = 1 << ACPI_FADT_F_HW_REDUCED_ACPI,
         .xdsdt_tbl_offset = &dsdt_tbl_offset,
     };
@@ -1266,6 +1268,52 @@ build_dsdt(GArray *table_data, BIOSLinker *linker, VirtMachineState *vms)
     aml_append(dsdt, scope);
 
     pci0_scope = aml_scope("\\_SB.PCI0");
+    if (vms->asb_vmbus_probe) {
+        /* Follow OpenVMM's ARM64 VMBus layout. The GPU profile gives VMBus
+         * its own MMIO provider, without changing PCI/NVMe resource windows.
+         * This is address space only; GPU allocations supply backing later. */
+        Aml *dev = aml_device("VMBS");
+        Aml *parent = pci0_scope;
+        Aml *method;
+        Aml *crs = aml_resource_template();
+        uint32_t interrupt = 16;
+        if (vms->asb_gpupv_channels) {
+            Aml *mmio = aml_resource_template();
+            parent = aml_device("VMOD");
+            aml_append(parent, aml_name_decl("_HID", aml_string("ACPI0004")));
+            aml_append(parent, aml_name_decl("_UID", aml_int(0)));
+            aml_append(mmio, aml_qword_memory(AML_POS_DECODE, AML_MIN_FIXED,
+                AML_MAX_FIXED, AML_CACHEABLE, AML_READ_WRITE, 0,
+                ASB_GPUPV_MMIO_BASE,
+                ASB_GPUPV_MMIO_BASE + ASB_GPUPV_MMIO_SIZE - 1,
+                0, ASB_GPUPV_MMIO_SIZE));
+            aml_append(parent, aml_name_decl("_CRS", mmio));
+        }
+        aml_append(dev, aml_name_decl("STA", aml_int(0xf)));
+        aml_append(dev, aml_name_decl("_ADR", aml_int(0)));
+        aml_append(dev, aml_name_decl("_DDN", aml_string("VMBUS")));
+        aml_append(dev, aml_name_decl("_HID", aml_string("VMBus")));
+        aml_append(dev, aml_name_decl("_UID", aml_int(0)));
+        method = aml_method("_DIS", 0, AML_NOTSERIALIZED);
+        aml_append(method, aml_store(aml_and(aml_name("STA"), aml_int(0xd), NULL), aml_name("STA")));
+        aml_append(dev, method);
+        method = aml_method("_PS0", 0, AML_NOTSERIALIZED);
+        aml_append(method, aml_store(aml_or(aml_name("STA"), aml_int(0xf), NULL), aml_name("STA")));
+        aml_append(dev, method);
+        method = aml_method("_STA", 0, AML_NOTSERIALIZED);
+        aml_append(method, aml_return(aml_name("STA")));
+        aml_append(dev, method);
+        aml_append(dev, aml_name_decl("_PS3", aml_int(0)));
+        aml_append(crs, aml_interrupt(AML_CONSUMER, AML_EDGE, AML_ACTIVE_HIGH,
+                                     AML_EXCLUSIVE, &interrupt, 1));
+        aml_append(dev, aml_name_decl("_CRS", crs));
+        aml_append(parent, dev);
+        if (vms->asb_gpupv_channels) {
+            Aml *module_scope = aml_scope("\\_SB");
+            aml_append(module_scope, parent);
+            aml_append(dsdt, module_scope);
+        }
+    }
 
     aml_append(pci0_scope, build_pci_bridge_edsm());
     build_append_pci_bus_devices(pci0_scope, vms->bus);

@@ -399,6 +399,17 @@ static void gicv3_set_irq(void *opaque, int irq, int level)
     }
 }
 
+void arm_gicv3_inject_private(GICv3State *s, unsigned cpu, unsigned intid)
+{
+    assert(cpu < s->num_cpu && intid < GIC_INTERNAL);
+    if (intid < GIC_NR_SGIS) {
+        gicv3_redist_send_sgi(&s->cpu[cpu], GICV3_G1NS, intid, true);
+    } else {
+        gicv3_redist_set_irq(&s->cpu[cpu], intid, 1);
+        gicv3_redist_set_irq(&s->cpu[cpu], intid, 0);
+    }
+}
+
 static void arm_gicv3_post_load(GICv3State *s)
 {
     int i;

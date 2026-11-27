@@ -273,6 +273,7 @@ typedef struct IOMMUTLBEvent {
  * the block is shared or private, and MAP_PRIVATE is omitted.
  */
 #define RAM_PRIVATE (1 << 13)
+#define RAM_HVF_ALLOCATED (1 << 14)
 
 static inline void iommu_notifier_init(IOMMUNotifier *n, IOMMUNotify fn,
                                        IOMMUNotifierFlag flags,

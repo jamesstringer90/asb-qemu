@@ -18,6 +18,8 @@
 #include "system/memory.h"
 #include "system/hvf.h"
 #include "system/hvf_int.h"
+#include <Hypervisor/hv_vm_allocate.h>
+#include "qapi/error.h"
 #include "hw/core/cpu.h"
 #include "hw/core/boards.h"
 #include "trace.h"
@@ -58,6 +60,39 @@ void assert_hvf_ok_impl(hv_return_t ret, const char *file, unsigned int line,
         exp, hvf_return_string(ret), ret, file, line);
 
     abort();
+}
+
+bool hvf_anon_ram_supported(void)
+{
+    if (__builtin_available(macOS 12.1, *)) {
+        return true;
+    }
+    return false;
+}
+
+void *hvf_anon_ram_alloc(size_t size, Error **errp)
+{
+    if (__builtin_available(macOS 12.1, *)) {
+        void *memory = NULL;
+        hv_return_t result = hv_vm_allocate(&memory, size, HV_ALLOCATE_DEFAULT);
+        if (result != HV_SUCCESS) {
+            error_setg(errp, "Cannot allocate HVF guest memory: %s (0x%x)",
+                       hvf_return_string(result), result);
+            return NULL;
+        }
+        return memory;
+    }
+    error_setg(errp, "HVF guest memory allocation requires macOS 12.1");
+    return NULL;
+}
+
+void hvf_anon_ram_free(void *memory, size_t size)
+{
+    if (__builtin_available(macOS 12.1, *)) {
+        assert_hvf_ok(hv_vm_deallocate(memory, size));
+        return;
+    }
+    g_assert_not_reached();
 }
 
 static void do_hv_vm_protect(hwaddr start, size_t size,

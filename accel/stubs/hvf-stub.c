@@ -13,6 +13,21 @@ bool hvf_allowed;
 bool hvf_kernel_irqchip;
 bool hvf_nested_virt;
 
+bool hvf_anon_ram_supported(void)
+{
+    return false;
+}
+
+void *hvf_anon_ram_alloc(size_t size, Error **errp)
+{
+    g_assert_not_reached();
+}
+
+void hvf_anon_ram_free(void *memory, size_t size)
+{
+    g_assert_not_reached();
+}
+
 void hvf_nested_virt_enable(bool nested_virt)
 {
     /*

@@ -50,6 +50,16 @@ struct AccelCPUState {
     bool vtimer_masked;
     bool guest_debug_enabled;
     struct QEMUTimer *wfi_timer;
+    /* Per-VP state for the opt-in ARM64 Hyper-V initialization lab. */
+    uint64_t asb_hyperv_tlbi_control;
+    uint64_t asb_hyperv_synthetic_vector;
+    uint64_t asb_hyperv_crash_params[5];
+    uint64_t asb_synic_control;
+    uint64_t asb_synic_message_page;
+    uint64_t asb_synic_event_page;
+    uint64_t asb_synic_sints[16];
+    struct AsbSynicTimers *asb_synic_timers;
+    unsigned asb_native_irq_audits;
 #endif
 };
 

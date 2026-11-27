@@ -1,4 +1,38 @@
 # vmbus.c
+asb_gpupv_channel(bool global, bool open) "global=%d open=%d"
+asb_gpupv_adapter(uint32_t maximum, uint32_t minimum, uint32_t selected, uint32_t status) "maximum=%u minimum=%u selected=%u status=0x%x"
+asb_gpupv_adapter_info(uint32_t ddi, uint64_t luid, unsigned size) "ddi=0x%x luid=0x%"PRIx64" size=%u"
+asb_gpupv_query(uint32_t type, uint32_t size, uint32_t status) "type=%u size=%u status=0x%x"
+asb_gpupv_statistics(uint32_t type, uint32_t physical, uint32_t status) "type=%u physical=%u status=0x%x"
+asb_gpupv_io_space(uint64_t start, uint64_t length, uint32_t gpadl) "start=0x%"PRIx64" length=0x%"PRIx64" shared-gpadl=%u"
+asb_gpupv_registry(uint32_t type, uint32_t flags, uint32_t query_status, uint32_t bytes, uint32_t status) "type=%u flags=0x%x query-status=%u bytes=%u status=0x%x"
+asb_gpupv_package(bool enabled) "enabled=%d"
+asb_gpupv_ddi(uint32_t type, uint32_t input, uint32_t output, uint32_t status) "type=%u input=%u output=%u status=0x%x"
+asb_gpupv_registry_keys(const char *path, uint32_t status) "path=%s status=0x%x"
+asb_gpupv_node(uint32_t node, uint32_t status) "node=%u status=0x%x"
+asb_gpupv_fence_create(uint32_t handle, uint64_t value) "handle=0x%x value=0x%"PRIx64
+asb_gpupv_fence_destroy(uint32_t handle) "handle=0x%x"
+asb_gpupv_fence_clear(unsigned count) "count=%u"
+asb_gpupv_monitored_create(uint32_t handle, uint32_t process, uint32_t device, uint64_t address, uint64_t value) "handle=0x%x process=0x%x device=0x%x address=0x%"PRIx64" value=0x%"PRIx64
+asb_gpupv_fence_signal(uint32_t handle, uint64_t value) "handle=0x%x value=0x%"PRIx64
+asb_gpupv_cpu_wait(uint32_t process, uint32_t device, uint32_t count, uint32_t flags, uint64_t event) "process=0x%x device=0x%x count=%u flags=0x%x event=0x%"PRIx64
+asb_gpupv_cpu_event(uint32_t process, uint64_t event, uint64_t id) "process=0x%x event=0x%"PRIx64" id=%"PRIu64
+asb_gpupv_cpu_wait_cancel(uint32_t process, uint64_t event) "process=0x%x event=0x%"PRIx64
+asb_gpupv_gpu_wait(uint32_t context, uint32_t count, bool ready) "context=0x%x count=%u ready=%u"
+asb_gpupv_standard_surface(uint32_t type, uint32_t width, uint32_t height, uint32_t format, uint32_t allocation, uint32_t resource, uint32_t status) "type=%u width=%u height=%u format=%u allocation=%u resource=%u status=0x%x"
+asb_gpupv_process_create(uint32_t handle, uint64_t pid, uint8_t flags) "handle=0x%x pid=%"PRIu64" flags=0x%x"
+asb_gpupv_process_destroy(uint32_t handle) "handle=0x%x"
+asb_gpupv_process_clear(unsigned count) "count=%u"
+asb_gpupv_registry_value(const char *name) "name=%s"
+asb_gpupv_device_create(uint32_t handle, uint32_t process, bool cdd, uint32_t flags) "handle=0x%x process=0x%x cdd=%d flags=0x%x"
+asb_gpupv_device_destroy(uint32_t handle) "handle=0x%x"
+asb_gpupv_device_clear(unsigned count) "count=%u"
+asb_gpupv_context_create(uint32_t handle, uint32_t device, uint32_t hint, uint32_t flags) "handle=0x%x device=0x%x client_hint=%u flags=0x%x"
+asb_gpupv_context_destroy(uint32_t handle) "handle=0x%x"
+asb_gpupv_context_clear(unsigned count) "count=%u"
+asb_gpupv_packet(bool global, unsigned type, unsigned size, uint64_t transaction, bool completion, uint32_t command, uint32_t offset) "global=%d type=%u size=%u transaction=0x%"PRIx64" completion=%d command=%u offset=%u"
+asb_gpupv_payload(bool global, unsigned size, const char *hex) "global=%d size=%u bytes=%s"
+asb_gpupv_response(bool global, uint32_t command, uint32_t status, unsigned size, int result) "global=%d command=%u status=0x%x size=%u result=%d"
 vmbus_recv_message(uint32_t type, uint32_t size) "type %d size %d"
 vmbus_signal_event(void) ""
 vmbus_channel_notify_guest(uint32_t chan_id) "channel #%d"
@@ -18,6 +52,10 @@ vmbus_channel_open(uint32_t chan_id, uint32_t status) "channel #%d status %d"
 vmbus_close_channel(uint32_t chan_id) "channel #%d"
 vmbus_handle_vmfd_change(void) ""
 
+# AppSandbox GPU-PV paging queues
+asb_gpupv_paging_create(uint32_t handle, uint32_t device, uint32_t fence, uint64_t address) "handle=0x%x device=0x%x fence=0x%x address=0x%"PRIx64
+asb_gpupv_paging_destroy(uint32_t handle, uint32_t fence) "handle=0x%x fence=0x%x"
+
 # hv-balloon
 hv_balloon_state_change(const char *tostr) "-> %s"
 hv_balloon_incoming_version(uint16_t major, uint16_t minor) "incoming proto version %u.%u"
@@ -35,3 +73,30 @@ hv_balloon_remove_response_common(uint64_t countcommon, uint64_t startcommon, ui
 hv_balloon_remove_response_remainder(uint64_t count, uint64_t start, unsigned int both) "remove response remaining range %"PRIu64" @ 0x%"PRIx64", both %u"
 hv_balloon_map_slot(unsigned int idx, unsigned int total_slots, uint64_t offset) "mapping memslot %u / %u @ 0x%"PRIx64
 hv_balloon_unmap_slot(unsigned int idx, unsigned int total_slots, uint64_t offset) "unmapping memslot %u / %u @ 0x%"PRIx64
+
+asb_gpupv_allocation_create(uint32_t allocation, uint32_t resource, uint32_t device, uint32_t width, uint32_t height, uint64_t offset, uint64_t bytes) "allocation=0x%x resource=0x%x device=0x%x width=%u height=%u offset=0x%" PRIx64 " bytes=%" PRIu64
+asb_gpupv_allocation_destroy(uint32_t allocation, uint32_t resource) "allocation=0x%x resource=0x%x"
+asb_gpupv_allocation_lock(uint32_t allocation, uint64_t address) "allocation=0x%x address=0x%" PRIx64
+
+asb_gpupv_allocation_gpadl(uint32_t allocation, uint32_t gpadl, uint64_t bytes) "allocation=0x%x gpadl=%u bytes=%" PRIu64
+
+asb_gpupv_fence_share(uint32_t handle, uint32_t shared, uint32_t page) "handle=0x%x shared=0x%x page=%u"
+
+asb_gpupv_allocation_share(uint32_t handle, uint64_t key, uint32_t slot) "handle=0x%x key=0x%"PRIx64" slot=%u"
+asb_gpupv_redirected_fence(uint32_t handle, uint64_t value) "handle=0x%x value=%"PRIu64
+asb_gpupv_present_queue(uint32_t process, uint32_t context, uint64_t queue, uint64_t token, uint32_t flags) "process=0x%x context=0x%x queue=0x%"PRIx64" token=0x%"PRIx64" flags=0x%x"
+asb_gpupv_present_propagate(uint32_t context, uint64_t queue, uint64_t token, bool discarded, uint64_t id) "context=0x%x queue=0x%"PRIx64" token=0x%"PRIx64" discarded=%d id=%"PRIu64
+asb_gpupv_segment_sizes(uint64_t video, uint64_t system, uint64_t shared) "video=%"PRIu64" system=%"PRIu64" shared=%"PRIu64
+asb_gpupv_process_lease(uint32_t handle, uint64_t pid, uint32_t slot, bool published) "handle=0x%x pid=%"PRIu64" slot=%u published=%d"
+asb_gpupv_context_priority(uint32_t context, uint32_t process, bool set, uint8_t in_process, int32_t priority, uint32_t status) "context=0x%x process=0x%x set=%d in_process=%u priority=%d status=0x%x"
+asb_gpupv_native_queue(uint64_t queue, uint32_t type, uint64_t value) "queue=0x%"PRIx64" type=%u value=%"PRIu64
+asb_gpupv_native_binding(uint32_t context, uint64_t queue, uint64_t client) "context=0x%x queue=0x%"PRIx64" client=0x%"PRIx64
+asb_gpupv_deferred_signal(uint32_t process, uint32_t count, bool pending) "process=0x%x count=%u pending=%d"
+asb_gpupv_deferred_cancel(uint32_t process, uint32_t count, bool removed) "process=0x%x count=%u removed=%d"
+asb_gpupv_present_dependency(uint32_t context, uint64_t queue, uint64_t sequence, bool ready) "context=0x%x queue=0x%"PRIx64" sequence=%"PRIu64" ready=%d"
+asb_gpupv_native_wait(uint32_t context, uint64_t queue, uint64_t ticket, uint32_t dependencies) "context=0x%x queue=0x%"PRIx64" ticket=%"PRIu64" dependencies=%u"
+asb_gpupv_present_ready(uint32_t context, uint64_t queue, uint64_t sequence, uint64_t wait, uint64_t token) "context=0x%x queue=0x%"PRIx64" sequence=%"PRIu64" wait=%"PRIu64" token=0x%"PRIx64
+asb_gpupv_native_wait_accept(uint64_t queue, uint64_t ticket, uint64_t marker, uint32_t status) "queue=0x%"PRIx64" ticket=%"PRIu64" marker=%"PRIu64" status=0x%x"
+
+asb_gpupv_allocation_zero(uint32_t allocation, uint64_t bytes, int64_t ns) "allocation=0x%x bytes=%"PRIu64" zero_ns=%"PRId64
+asb_gpupv_surface_pool_exhausted(uint32_t process, uint32_t device, uint64_t requested, uint64_t free_bytes, uint64_t largest, unsigned slots, unsigned allocations, unsigned reservations) "process=0x%x device=0x%x requested=%" PRIu64 " free=%" PRIu64 " largest=%" PRIu64 " slots=%u allocations=%u reservations=%u"

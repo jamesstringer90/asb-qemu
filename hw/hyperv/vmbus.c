@@ -10,6 +10,7 @@
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
 #include "qemu/main-loop.h"
+#include "qemu/aio-wait.h"
 #include "exec/target_page.h"
 #include "qapi/error.h"
 #include "migration/vmstate.h"
@@ -22,6 +23,7 @@
 #include "exec/cpu-common.h"
 #include "system/kvm.h"
 #include "system/physmem.h"
+#include "system/memory_cached.h"
 #include "trace.h"
 
 enum {
@@ -80,6 +82,7 @@ typedef struct GpadlIter {
      * mappings) and thus exclude mapping leaks.
      */
     bool active;
+    bool direct;
 } GpadlIter;
 
 /*
@@ -157,6 +160,12 @@ struct VMBusChannel {
     uint8_t offer_state;
     uint8_t state;
     bool is_open;
+    bool in_progress;
+    bool closing;
+    AioContext *ctx;
+    QEMUBH *guest_notify_bh;
+    uint64_t generation, guest_notify_generation;
+    bool guest_notify_pending;
 
     /* main device worker; copied from the device class */
     VMBusChannelNotifyCb notify_cb;
@@ -241,6 +250,7 @@ struct VMBus {
     uint8_t rx_queue_size;
     QemuMutex rx_queue_lock;
 
+    QemuMutex gpadl_lock;
     QTAILQ_HEAD(, VMBusGpadl) gpadl_list;
     QTAILQ_HEAD(, VMBusChannel) channel_list;
 
@@ -297,23 +307,31 @@ static VMBusGpadl *find_gpadl(VMBus *vmbus, uint32_t gpadl_id)
 
 VMBusGpadl *vmbus_get_gpadl(VMBusChannel *chan, uint32_t gpadl_id)
 {
+    QEMU_LOCK_GUARD(&chan->vmbus->gpadl_lock);
     VMBusGpadl *gpadl = find_gpadl(chan->vmbus, gpadl_id);
-    if (!gpadl || !gpadl_full(gpadl)) {
+    if (!gpadl || !gpadl_full(gpadl) ||
+        gpadl->state == VMGPADL_TEARINGDOWN ||
+        gpadl->state == VMGPADL_TORNDOWN) {
         return NULL;
     }
     gpadl->refcount++;
     return gpadl;
 }
 
-void vmbus_put_gpadl(VMBusGpadl *gpadl)
+static void put_gpadl_locked(VMBusGpadl *gpadl)
 {
-    if (!gpadl) {
-        return;
-    }
     if (--gpadl->refcount) {
         return;
     }
     free_gpadl(gpadl);
+}
+
+void vmbus_put_gpadl(VMBusGpadl *gpadl)
+{
+    if (gpadl) {
+        QEMU_LOCK_GUARD(&gpadl->vmbus->gpadl_lock);
+        put_gpadl_locked(gpadl);
+    }
 }
 
 uint32_t vmbus_gpadl_len(VMBusGpadl *gpadl)
@@ -322,12 +340,35 @@ uint32_t vmbus_gpadl_len(VMBusGpadl *gpadl)
 }
 
 static void gpadl_iter_init(GpadlIter *iter, VMBusGpadl *gpadl,
-                            AddressSpace *as, DMADirection dir)
+                            AddressSpace *as, DMADirection dir, bool direct)
 {
     iter->gpadl = gpadl;
     iter->as = as;
     iter->dir = dir;
     iter->active = false;
+    iter->direct = direct;
+}
+
+static void *vmbus_dma_map(AddressSpace *as, dma_addr_t addr, dma_addr_t *len,
+                           DMADirection dir, bool direct)
+{
+    MemoryRegionCache cache = {0};
+    void *ptr = NULL;
+
+    if (!direct) {
+        return dma_memory_map(as, addr, len, dir, MEMTXATTRS_UNSPECIFIED);
+    }
+    if (*len && address_space_cache_init(&cache, as, addr, *len,
+                                         dir == DMA_DIRECTION_FROM_DEVICE) > 0 &&
+        cache.ptr && memory_region_is_ram(cache.mrs.mr)) {
+        *len = cache.len;
+        memory_region_ref(cache.mrs.mr);
+        ptr = cache.ptr;
+    } else {
+        *len = 0;
+    }
+    address_space_cache_destroy(&cache);
+    return ptr;
 }
 
 static inline void gpadl_iter_cache_unmap(GpadlIter *iter)
@@ -382,10 +423,12 @@ static ssize_t gpadl_iter_io(GpadlIter *iter, void *buf, uint32_t len)
 
             maddr = (iter->gpadl->gfns[idx] << TARGET_PAGE_BITS) | off_in_page;
 
-            iter->map = dma_memory_map(iter->as, maddr, &mlen, iter->dir,
-                                       MEMTXATTRS_UNSPECIFIED);
-            if (mlen != pgleft) {
-                dma_memory_unmap(iter->as, iter->map, mlen, iter->dir, 0);
+            iter->map = vmbus_dma_map(iter->as, maddr, &mlen, iter->dir,
+                                      iter->direct);
+            if (!iter->map || mlen != pgleft) {
+                if (iter->map) {
+                    dma_memory_unmap(iter->as, iter->map, mlen, iter->dir, 0);
+                }
                 iter->map = NULL;
                 return -EFAULT;
             }
@@ -449,6 +492,25 @@ static inline void gpadl_iter_end_io(GpadlIter *iter)
 static void vmbus_resched(VMBus *vmbus);
 static void vmbus_msg_cb(void *data, int status);
 
+ssize_t vmbus_gpadl_to_buf(VMBusChannel *chan, VMBusGpadl *gpadl,
+                          uint32_t off, void *buf, uint32_t len)
+{
+    GpadlIter iter;
+    if (off > vmbus_gpadl_len(gpadl) || len > vmbus_gpadl_len(gpadl) - off) {
+        return -EINVAL;
+    }
+    if (!len) {
+        return 0;
+    }
+    gpadl_iter_init(&iter, gpadl, chan->dev->dma_as, DMA_DIRECTION_TO_DEVICE,
+                    chan->ctx != NULL);
+    gpadl_iter_start_io(&iter);
+    gpadl_iter_seek(&iter, off);
+    ssize_t ret = gpadl_iter_io(&iter, buf, len);
+    gpadl_iter_end_io(&iter);
+    return ret;
+}
+
 ssize_t vmbus_iov_to_gpadl(VMBusChannel *chan, VMBusGpadl *gpadl, uint32_t off,
                            const struct iovec *iov, size_t iov_cnt)
 {
@@ -457,7 +519,7 @@ ssize_t vmbus_iov_to_gpadl(VMBusChannel *chan, VMBusGpadl *gpadl, uint32_t off,
     ssize_t ret = 0;
 
     gpadl_iter_init(&iter, gpadl, chan->dev->dma_as,
-                    DMA_DIRECTION_FROM_DEVICE);
+                    DMA_DIRECTION_FROM_DEVICE, chan->ctx != NULL);
     gpadl_iter_start_io(&iter);
     gpadl_iter_seek(&iter, off);
     for (i = 0; i < iov_cnt; i++) {
@@ -500,9 +562,9 @@ int vmbus_map_sgl(VMBusChanReq *req, DMADirection dir, struct iovec *iov,
                 goto err;
             }
 
-            iov[ret_cnt].iov_base = dma_memory_map(sgl->as, a, &l, dir,
-                                                   MEMTXATTRS_UNSPECIFIED);
-            if (!l) {
+            iov[ret_cnt].iov_base = vmbus_dma_map(sgl->as, a, &l, dir,
+                                                req->chan->ctx != NULL);
+            if (!iov[ret_cnt].iov_base || !l) {
                 ret = -EFAULT;
                 goto err;
             }
@@ -576,11 +638,13 @@ static vmbus_ring_buffer *ringbuf_map_hdr(VMBusRingBufCommon *ringbuf)
     vmbus_ring_buffer *rb;
     dma_addr_t mlen = sizeof(*rb);
 
-    rb = dma_memory_map(ringbuf->as, ringbuf->rb_addr, &mlen,
-                        DMA_DIRECTION_FROM_DEVICE, MEMTXATTRS_UNSPECIFIED);
-    if (mlen != sizeof(*rb)) {
-        dma_memory_unmap(ringbuf->as, rb, mlen,
-                         DMA_DIRECTION_FROM_DEVICE, 0);
+    rb = vmbus_dma_map(ringbuf->as, ringbuf->rb_addr, &mlen,
+                       DMA_DIRECTION_FROM_DEVICE, ringbuf->iter.direct);
+    if (!rb || mlen != sizeof(*rb)) {
+        if (rb) {
+            dma_memory_unmap(ringbuf->as, rb, mlen,
+                             DMA_DIRECTION_FROM_DEVICE, 0);
+        }
         return NULL;
     }
     return rb;
@@ -597,13 +661,13 @@ static void ringbuf_unmap_hdr(VMBusRingBufCommon *ringbuf,
 
 static void ringbuf_init_common(VMBusRingBufCommon *ringbuf, VMBusGpadl *gpadl,
                                 AddressSpace *as, DMADirection dir,
-                                uint32_t begin, uint32_t end)
+                                uint32_t begin, uint32_t end, bool direct)
 {
     ringbuf->as = as;
     ringbuf->rb_addr = gpadl->gfns[begin] << TARGET_PAGE_BITS;
     ringbuf->base = (begin + 1) << TARGET_PAGE_BITS;
     ringbuf->len = (end - begin - 1) << TARGET_PAGE_BITS;
-    gpadl_iter_init(&ringbuf->iter, gpadl, as, dir);
+    gpadl_iter_init(&ringbuf->iter, gpadl, as, dir, direct);
 }
 
 static int ringbufs_init(VMBusChannel *chan)
@@ -618,10 +682,11 @@ static int ringbufs_init(VMBusChannel *chan)
     }
 
     ringbuf_init_common(&recv_ringbuf->common, chan->gpadl, chan->dev->dma_as,
-                        DMA_DIRECTION_TO_DEVICE, 0, chan->ringbuf_send_offset);
+                        DMA_DIRECTION_TO_DEVICE, 0, chan->ringbuf_send_offset,
+                        chan->ctx != NULL);
     ringbuf_init_common(&send_ringbuf->common, chan->gpadl, chan->dev->dma_as,
                         DMA_DIRECTION_FROM_DEVICE, chan->ringbuf_send_offset,
-                        chan->gpadl->num_gfns);
+                        chan->gpadl->num_gfns, chan->ctx != NULL);
     send_ringbuf->wanted = 0;
     send_ringbuf->reserved = 0;
 
@@ -728,7 +793,7 @@ void vmbus_channel_notify_host(VMBusChannel *chan)
 
 bool vmbus_channel_is_open(VMBusChannel *chan)
 {
-    return chan->is_open;
+    return qatomic_read(&chan->is_open) && !qatomic_read(&chan->closing);
 }
 
 /*
@@ -737,7 +802,7 @@ bool vmbus_channel_is_open(VMBusChannel *chan)
  * flag (more recent guests) or setting a bit in the interrupt page and firing
  * the VMBus SINT (older guests).
  */
-static int vmbus_channel_notify_guest(VMBusChannel *chan)
+static int vmbus_channel_notify_guest_bql(VMBusChannel *chan)
 {
     int res = 0;
     unsigned long *int_map, mask;
@@ -767,6 +832,30 @@ static int vmbus_channel_notify_guest(VMBusChannel *chan)
 unmap:
     physical_memory_unmap(int_map, len, 1, dirty);
     return res;
+}
+
+static void channel_guest_notify_bh(void *opaque)
+{
+    VMBusChannel *chan = opaque;
+
+    assert(bql_locked());
+    if (qatomic_xchg(&chan->guest_notify_pending, false) &&
+        vmbus_channel_is_open(chan) &&
+        qatomic_read(&chan->guest_notify_generation) ==
+            qatomic_read(&chan->generation)) {
+        vmbus_channel_notify_guest_bql(chan);
+    }
+}
+
+static int vmbus_channel_notify_guest(VMBusChannel *chan)
+{
+    if (!chan->ctx) {
+        return vmbus_channel_notify_guest_bql(chan);
+    }
+    qatomic_set(&chan->guest_notify_generation, qatomic_read(&chan->generation));
+    qatomic_set(&chan->guest_notify_pending, true);
+    qemu_bh_schedule(chan->guest_notify_bh);
+    return 0;
 }
 
 #define VMBUS_PKT_TRAILER      sizeof(uint64_t)
@@ -1282,22 +1371,44 @@ void vmbus_free_req(void *req)
     g_free(req);
 }
 
+static void channel_run(void *opaque)
+{
+    VMBusChannel *chan = opaque;
+    assert(chan->ctx ? in_aio_context_home_thread(chan->ctx) : bql_locked());
+    if (!vmbus_channel_is_open(chan)) {
+        return;
+    }
+    if (chan->in_progress) {
+        /* A nested event must survive until the bounded worker returns. */
+        vmbus_channel_notify_host(chan);
+        return;
+    }
+    chan->in_progress = true;
+    /* Receives share their mapped ring only for this worker invocation.
+     * Sends may also originate from asynchronous completion callbacks. */
+    VMBusRecvRingBuf *ringbuf = &chan->recv_ringbuf;
+    ringbuf_start_io(&ringbuf->common);
+    chan->notify_cb(chan);
+    ringbuf_end_io(&ringbuf->common);
+    chan->in_progress = false;
+}
+
+static void channel_inline_cb(void *opaque)
+{
+    VMBusChannel *chan = opaque;
+    VMBusDeviceClass *vdc = VMBUS_DEVICE_GET_CLASS(chan->dev);
+
+    if (!chan->ctx && vdc->chan_notify_vcpu_enabled(chan->dev)) {
+        channel_run(chan);
+    } else {
+        event_notifier_set(&chan->notifier);
+    }
+}
+
 static void channel_event_cb(EventNotifier *e)
 {
-    VMBusChannel *chan = container_of(e, VMBusChannel, notifier);
     if (event_notifier_test_and_clear(e)) {
-        /*
-         * All receives are supposed to happen within the device worker, so
-         * bracket it with ringbuf_start/end_io on the receive ringbuffer, and
-         * potentially reuse the cached mapping throughout the worker.
-         * Can't do this for sends as they may happen outside the device
-         * worker.
-         */
-        VMBusRecvRingBuf *ringbuf = &chan->recv_ringbuf;
-        ringbuf_start_io(&ringbuf->common);
-        chan->notify_cb(chan);
-        ringbuf_end_io(&ringbuf->common);
-
+        channel_run(container_of(e, VMBusChannel, notifier));
     }
 }
 
@@ -1419,13 +1530,53 @@ static HvSintRoute *make_sint_route(VMBus *vmbus, uint32_t vp_index)
     return hyperv_sint_route_new(vp_index, VMBUS_SINT, NULL, NULL);
 }
 
+typedef struct VMBusChannelOpen {
+    VMBusChannel *chan;
+    int result;
+} VMBusChannelOpen;
+
+static void channel_open_bh(void *opaque)
+{
+    VMBusChannelOpen *data = opaque;
+    VMBusDeviceClass *vdc = VMBUS_DEVICE_GET_CLASS(data->chan->dev);
+
+    data->result = vdc->open_channel ? vdc->open_channel(data->chan) : 0;
+}
+
+static void channel_attach_bh(void *opaque)
+{
+    VMBusChannel *chan = opaque;
+
+    aio_set_event_notifier(chan->ctx, &chan->notifier, channel_event_cb,
+                           NULL, NULL);
+}
+
+static void channel_close_bh(void *opaque)
+{
+    VMBusChannel *chan = opaque;
+    VMBusDeviceClass *vdc = VMBUS_DEVICE_GET_CLASS(chan->dev);
+
+    if (chan->ctx) {
+        aio_set_event_notifier(chan->ctx, &chan->notifier, NULL, NULL, NULL);
+    }
+    if (vdc->close_channel) {
+        vdc->close_channel(chan);
+    }
+    qatomic_set(&chan->is_open, false);
+}
+
 static void open_channel(VMBusChannel *chan)
 {
     VMBusDeviceClass *vdc = VMBUS_DEVICE_GET_CLASS(chan->dev);
+    VMBusChannelOpen data = {.chan = chan};
 
+    chan->ctx = vdc->chan_aio_context ? vdc->chan_aio_context(chan->dev) : NULL;
+    if (chan->ctx) {
+        aio_context_ref(chan->ctx);
+    }
     chan->gpadl = vmbus_get_gpadl(chan, chan->ringbuf_gpadl);
     if (!chan->gpadl) {
-        return;
+        goto unref_context;
     }
 
     if (ringbufs_init(chan)) {
@@ -1436,10 +1587,16 @@ static void open_channel(VMBusChannel *chan)
         goto put_gpadl;
     }
 
-    event_notifier_set_handler(&chan->notifier, channel_event_cb);
+    if (chan->ctx) {
+        chan->guest_notify_bh = qemu_bh_new(channel_guest_notify_bh, chan);
+    } else {
+        event_notifier_set_handler(&chan->notifier, channel_event_cb);
+    }
 
-    if (hyperv_set_event_flag_handler(chan_connection_id(chan),
-                                      &chan->notifier)) {
+    if (hyperv_set_event_flag_handler_full(chan_connection_id(chan),
+            &chan->notifier,
+            !chan->ctx && vdc->chan_notify_vcpu_enabled ? channel_inline_cb : NULL,
+            chan)) {
         goto cleanup_notifier;
     }
 
@@ -1448,42 +1605,77 @@ static void open_channel(VMBusChannel *chan)
         goto clear_event_flag_handler;
     }
 
-    if (vdc->open_channel && vdc->open_channel(chan)) {
+    if (chan->ctx) {
+        aio_wait_bh_oneshot(chan->ctx, channel_open_bh, &data);
+    } else {
+        channel_open_bh(&data);
+    }
+    if (data.result) {
         goto unref_sint_route;
     }
 
-    chan->is_open = true;
+    qatomic_inc(&chan->generation);
+    qatomic_set(&chan->closing, false);
+    qatomic_set(&chan->is_open, true);
+    if (chan->ctx) {
+        aio_wait_bh_oneshot(chan->ctx, channel_attach_bh, chan);
+    }
     return;
 
 unref_sint_route:
     hyperv_sint_route_unref(chan->notify_route);
+    chan->notify_route = NULL;
 clear_event_flag_handler:
     hyperv_set_event_flag_handler(chan_connection_id(chan), NULL);
 cleanup_notifier:
-    event_notifier_set_handler(&chan->notifier, NULL);
+    if (chan->guest_notify_bh) {
+        qemu_bh_delete(chan->guest_notify_bh);
+        chan->guest_notify_bh = NULL;
+    }
+    if (!chan->ctx) {
+        event_notifier_set_handler(&chan->notifier, NULL);
+    }
     event_notifier_cleanup(&chan->notifier);
 put_gpadl:
     vmbus_put_gpadl(chan->gpadl);
+    chan->gpadl = NULL;
+unref_context:
+    if (chan->ctx) {
+        aio_context_unref(chan->ctx);
+        chan->ctx = NULL;
+    }
 }
 
 static void close_channel(VMBusChannel *chan)
 {
-    VMBusDeviceClass *vdc = VMBUS_DEVICE_GET_CLASS(chan->dev);
-
-    if (!chan->is_open) {
+    if (!qatomic_read(&chan->is_open) || qatomic_read(&chan->closing)) {
         return;
     }
 
-    if (vdc->close_channel) {
-        vdc->close_channel(chan);
+    if (chan->ctx) {
+        qatomic_set(&chan->closing, true);
+        hyperv_set_event_flag_handler(chan_connection_id(chan), NULL);
+        aio_wait_bh_oneshot(chan->ctx, channel_close_bh, chan);
+        qatomic_inc(&chan->generation);
+        qatomic_set(&chan->guest_notify_pending, false);
+        qemu_bh_delete(chan->guest_notify_bh);
+        chan->guest_notify_bh = NULL;
+    } else {
+        channel_close_bh(chan);
+        hyperv_set_event_flag_handler(chan_connection_id(chan), NULL);
+        event_notifier_set_handler(&chan->notifier, NULL);
     }
 
     hyperv_sint_route_unref(chan->notify_route);
-    hyperv_set_event_flag_handler(chan_connection_id(chan), NULL);
-    event_notifier_set_handler(&chan->notifier, NULL);
+    chan->notify_route = NULL;
     event_notifier_cleanup(&chan->notifier);
     vmbus_put_gpadl(chan->gpadl);
-    chan->is_open = false;
+    chan->gpadl = NULL;
+    if (chan->ctx) {
+        aio_context_unref(chan->ctx);
+        chan->ctx = NULL;
+    }
+    qatomic_set(&chan->closing, false);
 }
 
 static int channel_post_load(void *opaque, int version_id)
@@ -1632,12 +1824,15 @@ static void vmbus_deinit(VMBus *vmbus)
     VMBusGpadl *gpadl, *tmp_gpadl;
     VMBusChannel *chan;
 
+    qemu_mutex_lock(&vmbus->gpadl_lock);
     QTAILQ_FOREACH_SAFE(gpadl, &vmbus->gpadl_list, link, tmp_gpadl) {
         if (gpadl->state == VMGPADL_TORNDOWN) {
             continue;
         }
-        vmbus_put_gpadl(gpadl);
+        gpadl->state = VMGPADL_TORNDOWN;
+        put_gpadl_locked(gpadl);
     }
+    qemu_mutex_unlock(&vmbus->gpadl_lock);
 
     QTAILQ_FOREACH(chan, &vmbus->channel_list, link) {
         chan->offer_state = VMOFFER_INIT;
@@ -1813,6 +2008,8 @@ static void handle_gpadl_header(VMBus *vmbus, vmbus_message_gpadl_header *msg,
         return;
     }
 
+    QEMU_LOCK_GUARD(&vmbus->gpadl_lock);
+
     /* ignore requests to create already existing GPADLs */
     if (find_gpadl(vmbus, msg->gpadl_id)) {
         return;
@@ -1843,8 +2040,9 @@ static void handle_gpadl_body(VMBus *vmbus, vmbus_message_gpadl_body *msg,
 
     trace_vmbus_gpadl_body(msg->gpadl_id);
 
+    QEMU_LOCK_GUARD(&vmbus->gpadl_lock);
     gpadl = find_gpadl(vmbus, msg->gpadl_id);
-    if (!gpadl) {
+    if (!gpadl || gpadl_full(gpadl) || gpadl->state != VMGPADL_INIT) {
         return;
     }
 
@@ -1864,27 +2062,30 @@ static void handle_gpadl_body(VMBus *vmbus, vmbus_message_gpadl_body *msg,
 static void send_create_gpadl(VMBus *vmbus)
 {
     VMBusGpadl *gpadl;
+    struct vmbus_message_gpadl_created msg = {
+        .header.message_type = VMBUS_MSG_GPADL_CREATED,
+    };
+    bool found = false;
 
+    qemu_mutex_lock(&vmbus->gpadl_lock);
     QTAILQ_FOREACH(gpadl, &vmbus->gpadl_list, link) {
         if (gpadl_full(gpadl) && gpadl->state == VMGPADL_INIT) {
-            struct vmbus_message_gpadl_created msg = {
-                .header.message_type = VMBUS_MSG_GPADL_CREATED,
-                .gpadl_id = gpadl->id,
-                .child_relid = gpadl->child_relid,
-            };
-
-            trace_vmbus_gpadl_created(gpadl->id);
-            post_msg(vmbus, &msg, sizeof(msg));
-            return;
+            msg.gpadl_id = gpadl->id;
+            msg.child_relid = gpadl->child_relid;
+            found = true;
+            break;
         }
     }
-
-    g_assert_not_reached();
+    qemu_mutex_unlock(&vmbus->gpadl_lock);
+    assert(found);
+    trace_vmbus_gpadl_created(msg.gpadl_id);
+    post_msg(vmbus, &msg, sizeof(msg));
 }
 
 static bool complete_create_gpadl(VMBus *vmbus)
 {
     VMBusGpadl *gpadl;
+    QEMU_LOCK_GUARD(&vmbus->gpadl_lock);
 
     QTAILQ_FOREACH(gpadl, &vmbus->gpadl_list, link) {
         if (gpadl_full(gpadl) && gpadl->state == VMGPADL_INIT) {
@@ -1895,6 +2096,10 @@ static bool complete_create_gpadl(VMBus *vmbus)
     }
 
     g_assert_not_reached();
+}
+
+static void gpadl_teardown_barrier(void *opaque)
+{
 }
 
 static void handle_gpadl_teardown(VMBus *vmbus,
@@ -1909,43 +2114,55 @@ static void handle_gpadl_teardown(VMBus *vmbus,
 
     trace_vmbus_gpadl_teardown(msg->gpadl_id);
 
-    gpadl = find_gpadl(vmbus, msg->gpadl_id);
-    if (!gpadl || gpadl->state == VMGPADL_TORNDOWN) {
-        return;
+    {
+        QEMU_LOCK_GUARD(&vmbus->gpadl_lock);
+        gpadl = find_gpadl(vmbus, msg->gpadl_id);
+        if (!gpadl || gpadl->state == VMGPADL_TORNDOWN) {
+            return;
+        }
+        gpadl->state = VMGPADL_TEARINGDOWN;
     }
+    VMBusChannel *chan;
 
-    gpadl->state = VMGPADL_TEARINGDOWN;
+    QTAILQ_FOREACH(chan, &vmbus->channel_list, link) {
+        if (chan->ctx) {
+            aio_wait_bh_oneshot(chan->ctx, gpadl_teardown_barrier, NULL);
+        }
+    }
     vmbus->state = VMBUS_TEARDOWN_GPADL;
 }
 
 static void send_teardown_gpadl(VMBus *vmbus)
 {
     VMBusGpadl *gpadl;
+    struct vmbus_message_gpadl_torndown msg = {
+        .header.message_type = VMBUS_MSG_GPADL_TORNDOWN,
+    };
+    bool found = false;
 
+    qemu_mutex_lock(&vmbus->gpadl_lock);
     QTAILQ_FOREACH(gpadl, &vmbus->gpadl_list, link) {
         if (gpadl->state == VMGPADL_TEARINGDOWN) {
-            struct vmbus_message_gpadl_torndown msg = {
-                .header.message_type = VMBUS_MSG_GPADL_TORNDOWN,
-                .gpadl_id = gpadl->id,
-            };
-
-            trace_vmbus_gpadl_torndown(gpadl->id);
-            post_msg(vmbus, &msg, sizeof(msg));
-            return;
+            msg.gpadl_id = gpadl->id;
+            found = true;
+            break;
         }
     }
-
-    g_assert_not_reached();
+    qemu_mutex_unlock(&vmbus->gpadl_lock);
+    assert(found);
+    trace_vmbus_gpadl_torndown(msg.gpadl_id);
+    post_msg(vmbus, &msg, sizeof(msg));
 }
 
 static bool complete_teardown_gpadl(VMBus *vmbus)
 {
     VMBusGpadl *gpadl;
+    QEMU_LOCK_GUARD(&vmbus->gpadl_lock);
 
     QTAILQ_FOREACH(gpadl, &vmbus->gpadl_list, link) {
         if (gpadl->state == VMGPADL_TEARINGDOWN) {
             gpadl->state = VMGPADL_TORNDOWN;
-            vmbus_put_gpadl(gpadl);
+            put_gpadl_locked(gpadl);
             return true;
         }
     }
@@ -2318,6 +2535,14 @@ error_out:
     error_propagate(errp, err);
 }
 
+static void vmbus_dev_reset_bh(void *opaque)
+{
+    VMBusDevice *vdev = opaque;
+    VMBusDeviceClass *vdc = VMBUS_DEVICE_GET_CLASS(vdev);
+
+    vdc->vmdev_reset(vdev);
+}
+
 static void vmbus_dev_reset(DeviceState *dev)
 {
     uint16_t i;
@@ -2333,15 +2558,26 @@ static void vmbus_dev_reset(DeviceState *dev)
     }
 
     if (vdc->vmdev_reset) {
-        vdc->vmdev_reset(vdev);
+        AioContext *ctx = vdc->chan_aio_context ? vdc->chan_aio_context(vdev) : NULL;
+
+        if (ctx) {
+            aio_wait_bh_oneshot(ctx, vmbus_dev_reset_bh, vdev);
+        } else {
+            vmbus_dev_reset_bh(vdev);
+        }
     }
 }
 
 static void vmbus_dev_unrealize(DeviceState *dev)
 {
+    uint16_t i;
     VMBusDevice *vdev = VMBUS_DEVICE(dev);
     VMBusDeviceClass *vdc = VMBUS_DEVICE_GET_CLASS(vdev);
 
+    for (i = 0; i < vdev->num_channels; i++) {
+        close_channel(&vdev->channels[i]);
+        vdev->channels[i].state = VMCHAN_INIT;
+    }
     if (vdc->vmdev_unrealize) {
         vdc->vmdev_unrealize(vdev);
     }
@@ -2352,6 +2588,7 @@ static void vmbus_dev_unrealize(DeviceState *dev)
  * If the KVM fd changes because of VM reset in confidential guests,
  * reassociate event fd with the new KVM fd.
  */
+#ifdef __linux__
 static int vmbus_handle_vmfd_change(NotifierWithReturn *notifier,
                                     void *data, Error** errp)
 {
@@ -2374,6 +2611,7 @@ static int vmbus_handle_vmfd_change(NotifierWithReturn *notifier,
     trace_vmbus_handle_vmfd_change();
     return ret;
 }
+#endif
 
 static const Property vmbus_dev_props[] = {
     DEFINE_PROP_UUID("instanceid", VMBusDevice, instanceid),
@@ -2432,6 +2670,7 @@ static void vmbus_realize(BusState *bus, Error **errp)
     VMBus *vmbus = VMBUS(bus);
 
     qemu_mutex_init(&vmbus->rx_queue_lock);
+    qemu_mutex_init(&vmbus->gpadl_lock);
 
     QTAILQ_INIT(&vmbus->gpadl_list);
     QTAILQ_INIT(&vmbus->channel_list);
@@ -2457,8 +2696,10 @@ static void vmbus_realize(BusState *bus, Error **errp)
         goto clear_event_notifier;
     }
 
+#ifdef __linux__
     vmbus->vmbus_vmfd_change_notifier.notify = vmbus_handle_vmfd_change;
     kvm_vmfd_add_change_notifier(&vmbus->vmbus_vmfd_change_notifier);
+#endif
 
     return;
 
@@ -2467,6 +2708,7 @@ clear_event_notifier:
 remove_msg_handler:
     hyperv_set_msg_handler(VMBUS_MESSAGE_CONNECTION_ID, NULL, NULL);
 error_out:
+    qemu_mutex_destroy(&vmbus->gpadl_lock);
     qemu_mutex_destroy(&vmbus->rx_queue_lock);
 }
 
@@ -2478,6 +2720,7 @@ static void vmbus_unrealize(BusState *bus)
     hyperv_set_event_flag_handler(VMBUS_EVENT_CONNECTION_ID, NULL);
     event_notifier_cleanup(&vmbus->notifier);
 
+    qemu_mutex_destroy(&vmbus->gpadl_lock);
     qemu_mutex_destroy(&vmbus->rx_queue_lock);
 }
 
@@ -2513,6 +2756,21 @@ static void vmbus_class_init(ObjectClass *klass, const void *data)
     rc->phases.hold = vmbus_reset_hold;
 }
 
+static int vmbus_pre_save(void *opaque)
+{
+    VMBus *vmbus = opaque;
+
+    qemu_mutex_lock(&vmbus->gpadl_lock);
+    return 0;
+}
+
+static void vmbus_post_save(void *opaque)
+{
+    VMBus *vmbus = opaque;
+
+    qemu_mutex_unlock(&vmbus->gpadl_lock);
+}
+
 static int vmbus_pre_load(void *opaque)
 {
     VMBusChannel *chan;
@@ -2523,6 +2781,7 @@ static int vmbus_pre_load(void *opaque)
      * for each channel, so clean up the ones allocated at realize
      */
     QTAILQ_FOREACH(chan, &vmbus->channel_list, link) {
+        close_channel(chan);
         unregister_chan_id(chan);
     }
 
@@ -2540,10 +2799,12 @@ static int vmbus_post_load(void *opaque, int version_id)
         return ret;
     }
 
+    qemu_mutex_lock(&vmbus->gpadl_lock);
     QTAILQ_FOREACH(gpadl, &vmbus->gpadl_list, link) {
         gpadl->vmbus = vmbus;
         gpadl->refcount = 1;
     }
+    qemu_mutex_unlock(&vmbus->gpadl_lock);
 
     /*
      * reopening channels depends on initialized vmbus so it's done here
@@ -2618,6 +2879,8 @@ static const VMStateDescription vmstate_vmbus = {
     .minimum_version_id = 0,
     .pre_load = vmbus_pre_load,
     .post_load = vmbus_post_load,
+    .pre_save = vmbus_pre_save,
+    .post_save = vmbus_post_save,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8(state, VMBus),
         VMSTATE_UINT32(version, VMBus),
