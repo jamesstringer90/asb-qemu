@@ -16,6 +16,10 @@ vhost_user = static_library('vhost-user',
                             dependencies: threads,
                             c_args: '-D_GNU_SOURCE')
 
+vhost_user_core_dep = declare_dependency(link_with: vhost_user,
+                                         dependencies: threads,
+                                         include_directories: include_directories('.'))
+
 executable('link-test', files('link-test.c'),
            link_whole: vhost_user)
 

@@ -18,7 +18,11 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <poll.h>
+#ifdef __linux__
 #include <linux/vhost.h>
+#else
+#include "standard-headers/linux/vhost_types.h"
+#endif
 #include <pthread.h>
 #include "standard-headers/linux/virtio_ring.h"
 

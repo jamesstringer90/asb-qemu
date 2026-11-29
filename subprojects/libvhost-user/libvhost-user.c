@@ -28,9 +28,45 @@
 #include <inttypes.h>
 #include <sys/types.h>
 #include <sys/socket.h>
-#include <sys/eventfd.h>
 #include <sys/mman.h>
+#ifdef __APPLE__
+#include <libkern/OSByteOrder.h>
+#define le16toh(x) OSSwapLittleToHostInt16(x)
+#define le32toh(x) OSSwapLittleToHostInt32(x)
+#define le64toh(x) OSSwapLittleToHostInt64(x)
+#define htole16(x) OSSwapHostToLittleInt16(x)
+#define htole32(x) OSSwapHostToLittleInt32(x)
+#define htole64(x) OSSwapHostToLittleInt64(x)
+typedef uint64_t eventfd_t;
+static int eventfd_read(int fd, eventfd_t *value)
+{
+    uint64_t tokens[64];
+    ssize_t n;
+    *value = 0;
+    do {
+        n = read(fd, tokens, sizeof(tokens));
+        if (n > 0) {
+            *value += n / sizeof(uint64_t);
+        }
+    } while (n == sizeof(tokens) || (n < 0 && errno == EINTR));
+    if (n == 0) {
+        errno = EPIPE;
+        return -1;
+    }
+    return n < 0 && errno != EAGAIN ? -1 : 0;
+}
+static int eventfd_write(int fd, eventfd_t value)
+{
+    ssize_t n;
+    do {
+        n = write(fd, &value, sizeof(value));
+    } while (n < 0 && errno == EINTR);
+    return n == sizeof(value) || (n < 0 && errno == EAGAIN) ? 0 : -1;
+}
+#else
+#include <sys/eventfd.h>
 #include <endian.h>
+#endif
 
 /* Necessary to provide VIRTIO_F_VERSION_1 on system
  * with older linux headers. Must appear before
@@ -552,13 +588,22 @@ vu_message_read_default(VuDev *dev, int conn_fd, VhostUserMsg *vmsg)
     int rc;
 
     do {
+#ifdef __APPLE__
+        rc = recvmsg(conn_fd, &msg, MSG_WAITALL);
+#else
         rc = recvmsg(conn_fd, &msg, 0);
+#endif
     } while (rc < 0 && (errno == EINTR || errno == EAGAIN));
 
     if (rc < 0) {
         vu_panic(dev, "Error while recvmsg: %s", strerror(errno));
         return false;
     }
+#ifdef __APPLE__
+    if (rc == 0) {
+        return false;
+    }
+#endif
 
     vmsg->fd_num = 0;
     for (cmsg = CMSG_FIRSTHDR(&msg);
@@ -574,6 +619,12 @@ vu_message_read_default(VuDev *dev, int conn_fd, VhostUserMsg *vmsg)
         }
     }
 
+#ifdef __APPLE__
+    if (rc != VHOST_USER_HDR_SIZE) {
+        goto fail;
+    }
+#endif
+
     if (vmsg->size > sizeof(vmsg->payload)) {
         vu_panic(dev,
                  "Error: too big message request: %d, size: vmsg->size: %u, "
@@ -584,7 +635,11 @@ vu_message_read_default(VuDev *dev, int conn_fd, VhostUserMsg *vmsg)
 
     if (vmsg->size) {
         do {
+#ifdef __APPLE__
+            rc = recv(conn_fd, &vmsg->payload, vmsg->size, MSG_WAITALL);
+#else
             rc = read(conn_fd, &vmsg->payload, vmsg->size);
+#endif
         } while (rc < 0 && (errno == EINTR || errno == EAGAIN));
 
         if (rc <= 0) {
@@ -592,7 +647,13 @@ vu_message_read_default(VuDev *dev, int conn_fd, VhostUserMsg *vmsg)
             goto fail;
         }
 
+#ifdef __APPLE__
+        if ((uint32_t)rc != vmsg->size) {
+            goto fail;
+        }
+#else
         assert((uint32_t)rc == vmsg->size);
+#endif
     }
 
     return true;
@@ -1470,6 +1531,7 @@ vu_set_vring_kick_exec(VuDev *dev, VhostUserMsg *vmsg)
         vu_panic(dev, "Failed to check inflights for vq: %d\n", index);
     }
 
+#ifndef __APPLE__
     /* Inject a kick to look for available vq buffers */
     if (dev->vq[index].kick_fd != -1) {
         int ret;
@@ -1483,6 +1545,7 @@ vu_set_vring_kick_exec(VuDev *dev, VhostUserMsg *vmsg)
                      "on vq: %d with error: %m\n", index);
         }
     }
+#endif
 
     return false;
 }
@@ -1803,6 +1866,9 @@ vu_get_protocol_features_exec(VuDev *dev, VhostUserMsg *vmsg)
     features &= ~(1ULL << VHOST_USER_PROTOCOL_F_INFLIGHT_SHMFD);
 #endif
 
+#ifdef __APPLE__
+    features &= (1ULL << VHOST_USER_PROTOCOL_F_REPLY_ACK);
+#endif
     vmsg_set_reply_u64(vmsg, features);
     return true;
 }
