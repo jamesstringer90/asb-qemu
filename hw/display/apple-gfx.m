@@ -767,7 +767,11 @@ bool apple_gfx_common_realize(AppleGFXState *s, DeviceState *dev,
 
     s->cursor_show = true;
 
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+    s->pgdev = PGCreateDeviceWithDescriptor(desc);
+#else
     s->pgdev = PGNewDeviceWithDescriptor(desc);
+#endif
 
     disp_desc = apple_gfx_prepare_display_descriptor(s);
     /*
