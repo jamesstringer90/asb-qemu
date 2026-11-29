@@ -3468,7 +3468,7 @@ endif
 if host_os == 'darwin' and have_vhost_net_user and vmnet.found() and \
    cc.has_header_symbol('vmnet/vmnet.h', 'vmnet_network_create_with_serialization', dependencies: vmnet)
   libvhost_user = subproject('libvhost-user')
-  executable('appsandbox-vhost-net',
+  executable('vmnet-io',
              files('contrib/vhost-user-net/vhost-user-vmnet.m'),
              dependencies: [vmnet, dependency('appleframeworks', modules: 'Foundation'),
                             libvhost_user.get_variable('vhost_user_core_dep')],
