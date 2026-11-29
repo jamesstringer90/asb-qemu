@@ -1,3 +1,4 @@
+#include "qemu/osdep.h"
 #import <Foundation/Foundation.h>
 #import <vmnet/vmnet.h>
 #include <xpc/xpc.h>
@@ -9,12 +10,13 @@
 #include <sys/socket.h>
 #include <grp.h>
 #include <arpa/inet.h>
-#include "qemu/compiler.h"
+#include "net/checksum.h"
 #include "standard-headers/linux/virtio_net.h"
 #include "standard-headers/linux/virtio_config.h"
 #include "libvhost-user.h"
 
-enum { Batch = 32, FrameLimit = 65536, SerializationLimit = 65536 };
+enum { Batch = 32, FrameLimit = 65536, SerializationLimit = 65536,
+       VmnetHeaderLength = sizeof(struct virtio_net_hdr_mrg_rxbuf) };
 
 static BOOL runAsOwner(uid_t uid, gid_t gid);
 
@@ -27,7 +29,7 @@ typedef struct {
 @interface VmnetPort : NSObject {
 @public
     Backend backend;
-    BOOL mergeable;
+    BOOL mergeable, guestChecksum, hostChecksum;
     size_t headerLength;
 }
 - (void)start:(xpc_object_t)network ownerUID:(uid_t)uid ownerGID:(gid_t)gid;
@@ -63,13 +65,17 @@ static void removeWatch(VuDev *dev, int fd)
 
 static uint64_t getFeatures(VuDev *dev)
 {
-    return UINT64_C(1) << VIRTIO_NET_F_MRG_RXBUF;
+    return (UINT64_C(1) << VIRTIO_NET_F_MRG_RXBUF) |
+           (UINT64_C(1) << VIRTIO_NET_F_CSUM) |
+           (UINT64_C(1) << VIRTIO_NET_F_GUEST_CSUM);
 }
 
 static void setFeatures(VuDev *dev, uint64_t features)
 {
     VmnetPort *port = portForDevice(dev);
     port->mergeable = (features >> VIRTIO_NET_F_MRG_RXBUF) & 1;
+    port->guestChecksum = (features >> VIRTIO_NET_F_GUEST_CSUM) & 1;
+    port->hostChecksum = (features >> VIRTIO_NET_F_CSUM) & 1;
     port->headerLength = port->mergeable || ((features >> VIRTIO_F_VERSION_1) & 1)
         ? sizeof(struct virtio_net_hdr_mrg_rxbuf) : sizeof(struct virtio_net_hdr);
 }
@@ -116,6 +122,17 @@ static void writeIov(const struct iovec *iov, unsigned count, size_t skip,
         length -= n;
         skip = 0;
     }
+}
+
+static BOOL completeChecksum(uint8_t *packet, size_t length, struct virtio_net_hdr *header)
+{
+    size_t start = OSSwapLittleToHostInt16(header->csum_start);
+    size_t offset = OSSwapLittleToHostInt16(header->csum_offset);
+    if (start > length || offset > length - start || length - start - offset < 2) return NO;
+    uint16_t checksum = net_checksum_finish_nozero(net_checksum_add((int)(length - start), packet + start));
+    packet[start + offset] = checksum >> 8;
+    packet[start + offset + 1] = checksum & 0xff;
+    return YES;
 }
 
 static BOOL queueReady(VuDev *dev, VuVirtq *queue)
@@ -181,6 +198,7 @@ static BOOL queueReady(VuDev *dev, VuVirtq *queue)
         xpc_object_t desc = xpc_dictionary_create(NULL, NULL, 0);
         xpc_dictionary_set_bool(desc, vmnet_allocate_mac_address_key, false);
         xpc_dictionary_set_bool(desc, vmnet_enable_isolation_key, false);
+        xpc_dictionary_set_bool(desc, vmnet_enable_virtio_header_key, true);
         self->_starting = YES;
         self->_interface = vmnet_interface_start_with_network(self->_network, desc, self->_queue,
             ^(vmnet_return_t result, xpc_object_t parameters) {
@@ -197,6 +215,7 @@ static BOOL queueReady(VuDev *dev, VuVirtq *queue)
                     if (self->_maxPacket < 14 || self->_maxPacket > FrameLimit) {
                         error = VMNET_FAILURE;
                     } else {
+                        self->_maxPacket += VmnetHeaderLength;
                         self->_rxStorage = [NSMutableData dataWithLength:self->_maxPacket * self->_readBatch];
                         self->_txStorage = [NSMutableData dataWithLength:self->_maxPacket * self->_writeBatch];
                         if (![self installBackend]) error = VMNET_FAILURE;
@@ -287,25 +306,33 @@ static BOOL queueReady(VuDev *dev, VuVirtq *queue)
         if (!element) break;
         elements[count++] = element;
         size_t length = iovLength(element->out_sg, element->out_num);
-        if (length < headerLength + 14 || length - headerLength > _maxPacket) continue;
+        if (length < headerLength + 14 || length - headerLength > _maxPacket - VmnetHeaderLength) continue;
         struct iovec *iov = element->out_sg;
         unsigned nvec = element->out_num;
-        size_t skip = headerLength;
-        while (nvec && skip >= iov->iov_len) { skip -= iov->iov_len; iov++; nvec--; }
-        if (!nvec) continue;
-        length -= headerLength;
-        if (nvec == 1) {
-            vectors[packetCount] = (struct iovec){(char *)iov->iov_base + skip, length};
+        if (nvec == 1 && headerLength == VmnetHeaderLength) {
+            vectors[packetCount] = (struct iovec){iov->iov_base, length};
         } else {
             char *buffer = (char *)_txStorage.mutableBytes + packetCount * _maxPacket;
             size_t offset = 0;
             for (unsigned i = 0; i < nvec; i++) {
-                size_t n = iov[i].iov_len - skip;
-                memcpy(buffer + offset, (char *)iov[i].iov_base + skip, n);
-                offset += n;
-                skip = 0;
+                memcpy(buffer + offset, iov[i].iov_base, iov[i].iov_len);
+                offset += iov[i].iov_len;
+            }
+            if (headerLength < VmnetHeaderLength) {
+                memmove(buffer + VmnetHeaderLength, buffer + headerLength, length - headerLength);
+                memset(buffer + headerLength, 0, VmnetHeaderLength - headerLength);
+                length += VmnetHeaderLength - headerLength;
             }
             vectors[packetCount] = (struct iovec){buffer, length};
+        }
+        struct virtio_net_hdr hdr;
+        memcpy(&hdr, vectors[packetCount].iov_base, sizeof(hdr));
+        if (hdr.gso_type != VIRTIO_NET_HDR_GSO_NONE || (hdr.flags & ~VIRTIO_NET_HDR_F_NEEDS_CSUM)) continue;
+        if (hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) {
+            size_t payload = length - VmnetHeaderLength;
+            size_t start = OSSwapLittleToHostInt16(hdr.csum_start);
+            size_t offset = OSSwapLittleToHostInt16(hdr.csum_offset);
+            if (!hostChecksum || start > payload || offset > payload - start || payload - start - offset < 2) continue;
         }
         packets[packetCount] = (struct vmpktdesc){length, &vectors[packetCount], 1, 0};
         packetCount++;
@@ -329,8 +356,16 @@ static BOOL queueReady(VuDev *dev, VuVirtq *queue)
     return !_failed && !vu_queue_empty(dev, queue);
 }
 
-- (BOOL)deliver:(const void *)packet length:(size_t)length used:(unsigned *)used
+- (BOOL)deliver:(void *)packet length:(size_t)length used:(unsigned *)used
 {
+    struct virtio_net_hdr_mrg_rxbuf header;
+    memcpy(&header, packet, sizeof(header));
+    packet = (uint8_t *)packet + sizeof(header);
+    length -= sizeof(header);
+    if (header.hdr.gso_type != VIRTIO_NET_HDR_GSO_NONE) {
+        [self fail:"Unexpected segmentation offload header"];
+        return NO;
+    }
     VuDev *dev = &backend.dev;
     VuVirtq *queue = vu_get_queue(dev, 0);
     VuVirtqElement *elements[VIRTQUEUE_MAX_SIZE];
@@ -357,8 +392,18 @@ static BOOL queueReady(VuDev *dev, VuVirtq *queue)
         if (count && (!mergeable || capacities[0] < headerLength)) [self fail:"Receive buffer too small"];
         return NO;
     }
-    struct virtio_net_hdr_mrg_rxbuf header = {0};
-    if (mergeable) header.num_buffers = OSSwapHostToLittleInt16(count);
+    if (!guestChecksum) {
+        if ((header.hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) &&
+            !completeChecksum(packet, length, &header.hdr)) {
+            vu_queue_rewind(dev, queue, count);
+            for (unsigned i = 0; i < count; i++) free(elements[i]);
+            [self fail:"Invalid receive checksum header"];
+            return NO;
+        }
+        header.hdr.flags = 0;
+        header.hdr.csum_start = header.hdr.csum_offset = 0;
+    }
+    header.num_buffers = mergeable ? OSSwapHostToLittleInt16(count) : 0;
     writeIov(elements[0]->in_sg, elements[0]->in_num, 0, &header, headerLength);
     size_t offset = 0;
     for (unsigned i = 0; i < count; i++) {
@@ -396,7 +441,7 @@ static BOOL queueReady(VuDev *dev, VuVirtq *queue)
     vu_queue_set_notification(dev, queue, 0);
     while (_rxIndex < _rxCount && used < queue->vring.num && !_failed) {
         size_t length = _rxPackets[_rxIndex].vm_pkt_size;
-        if (length >= 14 && length <= _maxPacket &&
+        if (length >= VmnetHeaderLength + 14 && length <= _maxPacket &&
             ![self deliver:_rxVectors[_rxIndex].iov_base length:length used:&used]) {
             blocked = YES;
             break;
@@ -410,7 +455,7 @@ static BOOL queueReady(VuDev *dev, VuVirtq *queue)
     vu_queue_set_notification(dev, queue, 1);
     if (_failed) return NO;
     if (blocked) {
-        return vu_queue_avail_bytes(dev, queue, (unsigned)(_rxPackets[_rxIndex].vm_pkt_size + headerLength), 0);
+        return vu_queue_avail_bytes(dev, queue, (unsigned)(_rxPackets[_rxIndex].vm_pkt_size - VmnetHeaderLength + headerLength), 0);
     }
     return !vu_queue_empty(dev, queue);
 }
