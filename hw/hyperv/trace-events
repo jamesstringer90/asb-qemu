@@ -2,6 +2,7 @@
 asb_gpupv_channel(bool global, bool open) "global=%d open=%d"
 asb_gpupv_adapter(uint32_t maximum, uint32_t minimum, uint32_t selected, uint32_t status) "maximum=%u minimum=%u selected=%u status=0x%x"
 asb_gpupv_adapter_info(uint32_t ddi, uint64_t luid, unsigned size) "ddi=0x%x luid=0x%"PRIx64" size=%u"
+asb_gpupv_adapter_route(unsigned adapter, uint64_t luid, uint64_t request_luid, uint32_t command, uint32_t query, uint32_t status) "adapter=%u luid=0x%"PRIx64" request-luid=0x%"PRIx64" command=%u query=%u status=0x%x"
 asb_gpupv_query(uint32_t type, uint32_t size, uint32_t status) "type=%u size=%u status=0x%x"
 asb_gpupv_statistics(uint32_t type, uint32_t physical, uint32_t status) "type=%u physical=%u status=0x%x"
 asb_gpupv_io_space(uint64_t start, uint64_t length, uint32_t gpadl) "start=0x%"PRIx64" length=0x%"PRIx64" shared-gpadl=%u"

@@ -3,6 +3,8 @@
 #define ASB_HVF_SYNIC_H
 #include "hw/arm/virt.h"
 
+/* Guest-visible partition reference clock in 100 ns units. */
+uint64_t asb_hvf_reference_time(void);
 void asb_synic_init(VirtMachineState *vms);
 void asb_synic_reset(VirtMachineState *vms);
 bool asb_synic_read(CPUState *cpu, uint32_t reg, uint64_t *value);

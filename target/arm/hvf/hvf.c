@@ -2424,7 +2424,7 @@ static uint64_t asb_refclock_convert(uint64_t counter, uint64_t scale,
     return (uint64_t)(((__uint128_t)counter * scale) >> 64) + offset;
 }
 
-static uint64_t asb_refclock_now(void)
+uint64_t asb_hvf_reference_time(void)
 {
     uint64_t counter = hvf_vtimer_val_raw();
     if (!vtimer.reference_scale) {
@@ -2579,7 +2579,7 @@ static bool asb_hyperv_read_register(CPUState *cpu, VirtMachineState *vms,
         *lo = cpu->cpu_index;
         return true;
     case 0x90004: /* TimeRefCount, 100 ns units. */
-        *lo = asb_refclock_now();
+        *lo = asb_hvf_reference_time();
         return true;
     case 0x90017: /* ReferenceTsc: page GPA, preserved low reserved bits, enable. */
         *lo = vtimer.reference_control;
@@ -2756,7 +2756,7 @@ static bool asb_hyperv_hvc(CPUState *cpu, CPUARMState *env, uint32_t immediate)
         if (reg == 0x90002) {
             qatomic_set(&vms->asb_hyperv_guest_id, lo);
         } else if (reg == 0x90017) {
-            asb_refclock_now();
+            asb_hvf_reference_time();
             if (!asb_refclock_publish(lo, true)) {
                 goto done;
             }

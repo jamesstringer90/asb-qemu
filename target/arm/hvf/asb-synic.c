@@ -81,7 +81,7 @@ typedef struct AsbSynicTimers {
 
 static uint64_t reference_time(void)
 {
-    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 100;
+    return asb_hvf_reference_time();
 }
 
 static void stimer_deliver(CPUState *cpu, run_on_cpu_data data)
@@ -135,9 +135,18 @@ static void stimer_retry(CPUState *cpu)
 
 static void stimer_schedule(AsbSynicTimer *t)
 {
-    /* A far-future unsigned guest deadline must not wrap QEMU's signed ns. */
-    uint64_t limit = INT64_MAX / 100;
-    timer_mod_ns(t->timer, MIN(t->deadline, limit) * 100);
+    /* Translate the guest's absolute reference-clock deadline into a relative
+     * QEMU timer interval. The HVF reference page and TimeRefCount use the
+     * pause-adjusted hardware counter; QEMU_CLOCK_VIRTUAL has its own origin.
+     * Scheduling the guest deadline directly in the latter clock can deliver
+     * interrupts before the guest's clock reaches the requested time. */
+    uint64_t now = reference_time();
+    int64_t virtual_now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint64_t remaining = t->deadline > now ? t->deadline - now : 0;
+    uint64_t limit = (INT64_MAX - virtual_now) / 100;
+    timer_mod_ns(t->timer, virtual_now + MIN(remaining, limit) * 100);
+    trace_hvf_gpupv_stimer_clock(t->cpu->cpu_index, t->index, t->config,
+                                t->deadline, now, virtual_now / 100);
 }
 
 static void stimer_fire(void *opaque)

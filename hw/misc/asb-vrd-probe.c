@@ -19,6 +19,7 @@ struct AsbVrdProbe {
     PCIDevice parent_obj;
     uint32_t protocol_version;
     uint32_t guest_caps;
+    bool secondary;
 };
 
 static uint32_t asb_vrd_read(PCIDevice *dev, uint32_t addr, int len)
@@ -49,7 +50,7 @@ static void asb_vrd_realize(PCIDevice *dev, Error **errp)
     AsbVrdProbe *s = ASB_VRD_PROBE(dev);
     /* Fixed lab channel instance. First 8 bytes also form the adapter LUID. */
     QemuUUID channel;
-    qemu_uuid_parse(ASB_GPUPV_ADAPTER_INSTANCE, &channel);
+    qemu_uuid_parse(s->secondary ? ASB_GPUPV_TEST_ADAPTER_INSTANCE : ASB_GPUPV_ADAPTER_INSTANCE, &channel);
     channel = qemu_uuid_bswap(channel); /* PCI and VMBus use the same LE GUID. */
     memcpy(dev->config + 0xc0, channel.data, sizeof(channel.data));
     pci_set_long(dev->config + 0xd0, s->protocol_version);
@@ -60,6 +61,7 @@ static void asb_vrd_realize(PCIDevice *dev, Error **errp)
 
 static const Property asb_vrd_properties[] = {
     DEFINE_PROP_UINT32("protocol-version", AsbVrdProbe, protocol_version, 40),
+    DEFINE_PROP_BOOL("secondary", AsbVrdProbe, secondary, false),
 };
 
 static void asb_vrd_class_init(ObjectClass *klass, const void *data)

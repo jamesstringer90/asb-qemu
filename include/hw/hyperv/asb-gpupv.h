@@ -11,6 +11,7 @@
  * Per-adapter instances instead come from the virtual PCI adapter. */
 #define ASB_GPUPV_GLOBAL_INSTANCE "711dad3a-73ce-468b-90a9-ede6906841b2"
 #define ASB_GPUPV_ADAPTER_INSTANCE "53420001-0041-0000-8000-000000000001"
+#define ASB_GPUPV_TEST_ADAPTER_INSTANCE "53420002-0041-0000-8000-000000000001"
 
 /* Reserve guest I/O address space; backing pages are mapped per allocation. */
 #define ASB_GPUPV_MMIO_MB 8192
