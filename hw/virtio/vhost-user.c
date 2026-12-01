@@ -1500,6 +1500,13 @@ static int vhost_user_set_vring_kick(struct vhost_dev *dev,
      * receiving a kick. The spec suggests this to improve compatibility.
      */
     if (file->fd != -1) {
+#ifdef CONFIG_DARWIN
+        VirtQueue *vq = virtio_get_queue(dev->vdev, file->index);
+        ret = event_notifier_set(virtio_queue_get_host_notifier(vq));
+        if (ret < 0) {
+            return ret;
+        }
+#else
         uint64_t val = 1;
         ssize_t nwritten;
 
@@ -1510,6 +1517,7 @@ static int vhost_user_set_vring_kick(struct vhost_dev *dev,
         if (nwritten < 0 && errno != EAGAIN /* back-end can already read */) {
             return -errno;
         }
+#endif
     }
 
     return 0;

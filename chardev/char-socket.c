@@ -978,6 +978,12 @@ static int tcp_chr_connect_client_sync(Chardev *chr, Error **errp)
         object_unref(OBJECT(sioc));
         return -1;
     }
+#ifdef CONFIG_DARWIN
+    if (s->addr->type == SOCKET_ADDRESS_TYPE_FD &&
+        qio_channel_has_feature(QIO_CHANNEL(sioc), QIO_CHANNEL_FEATURE_FD_PASS)) {
+        qemu_chr_set_feature(chr, QEMU_CHAR_FEATURE_FD_PASS);
+    }
+#endif
     tcp_chr_new_client(chr, sioc);
     object_unref(OBJECT(sioc));
     return 0;
