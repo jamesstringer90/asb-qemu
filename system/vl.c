@@ -3866,5 +3866,8 @@ void qemu_init(int argc, char **argv)
     if (migrate_mode() != MIG_MODE_CPR_EXEC) {
         os_setup_post();
     }
+#ifdef CONFIG_DARWIN
+    asb_gpu_rendezvous_publish();
+#endif
     resume_mux_open();
 }

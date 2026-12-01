@@ -2327,6 +2327,7 @@ void memory_global_after_dirty_log_sync(void);
  * only when the transaction ends (is committed).
  */
 void memory_region_transaction_begin(void);
+bool memory_region_transaction_in_progress(void);
 
 /**
  * memory_region_transaction_commit: Commit a transaction and make changes

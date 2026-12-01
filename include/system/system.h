@@ -26,6 +26,16 @@ void configure_rtc(QemuOpts *opts);
 
 void qemu_init_subsystems(void);
 
+#ifdef CONFIG_DARWIN
+void asb_gpu_rendezvous_prepare(void);
+void asb_gpu_rendezvous_publish(void);
+void asb_gpu_rendezvous_close_receive(void);
+uint32_t asb_gpu_rendezvous_receive_port(void);
+uint32_t asb_gpu_rendezvous_receive_external(uint64_t epoch, uint64_t client,
+                                            uint64_t sequence, uint64_t bytes,
+                                            const void *audit, size_t audit_bytes);
+#endif
+
 extern int autostart;
 
 typedef enum {

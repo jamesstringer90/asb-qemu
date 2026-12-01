@@ -8,6 +8,7 @@
 #define ASB_STANDARD_SURFACE_MAX_BYTES (UINT64_C(256) * 1024 * 1024)
 #define ASB_SURFACE_EXISTING_SYSMEM 1u
 #define ASB_SURFACE_SIMULTANEOUS_ACCESS 2u
+#define ASB_SURFACE_EXTERNAL_HEAP 4u
 /* Request-only flag. The key/slot/epoch identify reserved storage, not a
  * published allocation. CreateAllocation consumes it and clears this flag. */
 #define ASB_SURFACE_RESERVED UINT32_C(0x80000000)
@@ -23,6 +24,7 @@
 #define ASB_SURFACE_POOL_FEATURE_BUDGET_CHANGE 128u
 #define ASB_SURFACE_POOL_FEATURE_FP16 256u
 #define ASB_SURFACE_POOL_FEATURE_RGB10A2 512u
+#define ASB_SURFACE_POOL_FEATURE_EXTERNAL_HEAP 1024u
 static inline uint32_t asb_surface_format_bytes(uint32_t format)
 {
     switch (format) {

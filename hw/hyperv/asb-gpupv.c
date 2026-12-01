@@ -18,6 +18,13 @@
 #include "trace.h"
 #include "standard-surface.h"
 #include "gpu-control.h"
+#ifdef CONFIG_DARWIN
+#define ASB_EXTERNAL_HEAPS
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include "system/hvf.h"
+#include "system/system.h"
+#endif
 
 /* Independent split worker reports a genuine native queue failure. */
 #define ASB_SPLIT_CONTROL_QUEUE_FAILED 31u
@@ -167,6 +174,10 @@ typedef struct AsbGpuSurfaceBacking {
     GBytes *runtime_data;
     GBytes *resource_data;
     uint64_t access_epoch, access_queue, access_value;
+#ifdef ASB_EXTERNAL_HEAPS
+    struct AsbGpuExternalRange *external;
+    bool lease_initialized;
+#endif
 } AsbGpuSurfaceBacking;
 
 typedef struct AsbGpuAllocation {
@@ -248,6 +259,9 @@ typedef struct AsbGpuHost {
     AsbGpuSurfaceBacking *retired_surfaces[ASB_SURFACE_POOL_SLOTS];
     bool *surface_blocks;
     uint64_t surface_bytes;
+#ifdef ASB_EXTERNAL_HEAPS
+    Object *external_owner;
+#endif
 } AsbGpuHost;
 
 struct AsbGpuPv {
@@ -866,6 +880,10 @@ typedef struct AsbGpuRpcCompletion {
     AsbGpuSurfaceBacking *surfaces[2];
     uint8_t surface_reply[16];
     uint32_t rpc_pid;
+#ifdef ASB_EXTERNAL_HEAPS
+    bool external_heap, external_mapping;
+    uint64_t external_device;
+#endif
     struct {
         uint64_t queue, value, wait_ticket;
     } dependencies[64];
@@ -920,10 +938,22 @@ typedef struct AsbGpuControl {
     AsbGpuQueueDependency *wait_dependencies;
     unsigned future_count, wait_dependency_count;
     uint64_t surface_closures[ASB_SURFACE_POOL_SLOTS / 64];
+#ifdef ASB_EXTERNAL_HEAPS
+    bool external_peer_seen;
+    audit_token_t external_peer;
+#endif
 } AsbGpuControl;
 
 static void gpu_surface_collect_retired(AsbGpuHost *host, unsigned slot);
 static void gpu_surface_backing_unref(gpointer opaque);
+#ifdef ASB_EXTERNAL_HEAPS
+static bool gpu_external_heap_result(AsbGpuControl *c, const AsbGpuControlMessage *m);
+static bool gpu_external_capable(const AsbGpuHost *host);
+static uint32_t gpu_external_heap_admit(AsbGpuControl *c, AsbGpuRpcCompletion *p,
+                                        uint32_t process, uint32_t device,
+                                        uint64_t native_device);
+static void gpu_external_heap_cancel_pending(AsbGpuControl *c, AsbGpuRpcCompletion *p);
+#endif
 
 #define ASB_GPU_MAX_SIGNAL_CONTEXTS 64u
 #define ASB_GPU_MAX_SIGNAL_FENCES 32u
@@ -1673,6 +1703,9 @@ static void gpu_control_flush_one(AsbGpuControl *c)
             }
         }
         bool independent = p->memory_query || p->clock_query;
+#ifdef ASB_EXTERNAL_HEAPS
+        independent |= p->external_heap;
+#endif
         if (!p->ready && !p->dispatched && (!dispatch_blocked || independent)) {
             if (p->blit && gpu_surface_pending_before(c, p)) {
                 link = &p->next;
@@ -1744,6 +1777,16 @@ static void gpu_control_flush_one(AsbGpuControl *c)
                     m.status = cpu_to_le32(p->blit ? 0
                                           : p->rpc_backing ? p->rpc_pid
                                                            : p->native_wait && i + 1 == count);
+#ifdef ASB_EXTERNAL_HEAPS
+                    if (p->external_heap) {
+                        m.type = cpu_to_le32(ASB_GPU_CONTROL_PREPARE_EXTERNAL_HEAP);
+                        m.sequence = cpu_to_le64(
+                            (le64_to_cpu(p->admission_surface.resource_key) << 32) |
+                            le32_to_cpu(p->admission_surface.slot));
+                        m.object = cpu_to_le64(p->external_device);
+                        m.value = p->admission_surface.bytes;
+                    }
+#endif
                     if (p->native_wait && !p->future_wait) {
                         m.object = cpu_to_le64(p->dependencies[i].queue);
                         m.value = cpu_to_le64(p->dependencies[i].value);
@@ -1809,6 +1852,12 @@ static void gpu_control_flush_one(AsbGpuControl *c)
         }
         *link = p->next;
         c->pending_count--;
+#ifdef ASB_EXTERNAL_HEAPS
+        if (p->external_heap && (p->message.status || !chan ||
+                                 !vmbus_channel_is_open(chan))) {
+            gpu_external_heap_cancel_pending(c, p);
+        }
+#endif
         if (p->native_wait && !p->dispatched) {
             gpu_control_wait_failed(c, le64_to_cpu(p->message.sequence));
         }
@@ -1900,6 +1949,11 @@ static void gpu_control_cancel_channel_one(AsbGpuControl *c, VMBusChannel *chan)
         }
         *link = p->next;
         c->pending_count--;
+#ifdef ASB_EXTERNAL_HEAPS
+        if (p->external_heap) {
+            gpu_external_heap_cancel_pending(c, p);
+        }
+#endif
         vmbus_free_req(p->request);
         gpu_surface_backing_unref(p->rpc_backing);
         gpu_surface_backing_unref(p->surfaces[0]);
@@ -1925,6 +1979,11 @@ static void gpu_control_disconnect(AsbGpuControl *c)
         close(c->connection);
     }
     c->connection = -1;
+#ifdef ASB_EXTERNAL_HEAPS
+    if (c->rpc_features & ASB_GPU_CONTROL_FEATURE_EXTERNAL_HEAP) {
+        asb_gpu_rendezvous_close_receive();
+    }
+#endif
     if (c->rpc_features & ASB_SPLIT_FEATURE_QUEUE_FAILURE) {
         GHashTableIter failed_queues;
         gpointer value;
@@ -2140,6 +2199,18 @@ static void gpu_control_read(void *opaque)
         }
         uint64_t allowed_features = UINT32_MAX | ASB_GPU_CONTROL_FEATURE_BUDGET_CHANGE |
             ASB_SPLIT_FEATURE_QUEUE_FAILURE;
+#ifdef ASB_EXTERNAL_HEAPS
+        socklen_t peer_size = sizeof(c->external_peer);
+        if (le32_to_cpu(m.type) == ASB_GPU_CONTROL_HELLO && !c->epoch &&
+            (le64_to_cpu(m.value) & ASB_GPU_CONTROL_FEATURE_EXTERNAL_HEAP) &&
+            c->adapter == 1 && !c->external_peer_seen &&
+            asb_gpu_rendezvous_receive_port() && gpu_external_capable(c->host) &&
+            getsockopt(c->connection, SOL_LOCAL, LOCAL_PEERTOKEN,
+                       &c->external_peer, &peer_size) == 0 &&
+            peer_size == sizeof(c->external_peer)) {
+            allowed_features |= ASB_GPU_CONTROL_FEATURE_EXTERNAL_HEAP;
+        }
+#endif
         if (qatomic_read(&gpu_clock_source))
             allowed_features |= ASB_GPU_CONTROL_FEATURE_CLOCK;
         if (le32_to_cpu(m.type) == ASB_GPU_CONTROL_HELLO && !c->epoch && m.epoch && !m.client &&
@@ -2149,6 +2220,10 @@ static void gpu_control_read(void *opaque)
                                          !(le64_to_cpu(m.value) & ~allowed_features)))) {
             c->epoch = le64_to_cpu(m.epoch);
             c->rpc_features = le64_to_cpu(m.value);
+#ifdef ASB_EXTERNAL_HEAPS
+            c->external_peer_seen |=
+                (c->rpc_features & ASB_GPU_CONTROL_FEATURE_EXTERNAL_HEAP) != 0;
+#endif
             continue;
         }
         if (!c->epoch || le64_to_cpu(m.epoch) != c->epoch) {
@@ -2156,6 +2231,15 @@ static void gpu_control_read(void *opaque)
             return;
         }
         uint32_t type = le32_to_cpu(m.type);
+#ifdef ASB_EXTERNAL_HEAPS
+        if (type == ASB_GPU_CONTROL_EXTERNAL_HEAP_RESULT) {
+            if (!gpu_external_heap_result(c, &m)) {
+                gpu_control_disconnect(c);
+                return;
+            }
+            continue;
+        }
+#endif
         if (type == ASB_GPU_CONTROL_BUDGET_CHANGE) {
             if (!(c->rpc_features & ASB_GPU_CONTROL_FEATURE_BUDGET_CHANGE) || m.client ||
                 m.sequence || m.status || m.object || m.value) {
@@ -2582,6 +2666,8 @@ static int gpu_control_escape(AsbGpuPv *s, VMBusChanReq *req)
     p->message.type = cpu_to_le32(ASB_GPU_CONTROL_COMPLETE);
     p->message.status = cpu_to_le32(ASB_GPU_CONTROL_DEVICE_REMOVED);
     if (admission) {
+        p->message.object = 0;
+        p->message.value = 0;
         memcpy(&p->admission_surface, data + 48 + sizeof(m), sizeof(p->admission_surface));
         p->reply_bytes = sizeof(AsbGpuSurfaceAdmission);
     } else if (clock_anchor) {
@@ -2620,6 +2706,7 @@ static int gpu_control_escape(AsbGpuPv *s, VMBusChanReq *req)
                 a->process == process && a->backing && owner && owner->process_id &&
                 owner->process_id <= UINT32_MAX && a->backing->published &&
                 le32_to_cpu(a->backing->surface.kind) == ASB_SURFACE_KIND_BUFFER &&
+                !(le32_to_cpu(a->backing->surface.flags) & ASB_SURFACE_EXTERNAL_HEAP) &&
                 le64_to_cpu(a->backing->surface.resource_key) == key && a->backing->slot == slot &&
                 asb_gpu_rpc_range_valid(le64_to_cpu(a->backing->surface.bytes), range >> 32,
                                         (uint32_t)range)) {
@@ -2636,8 +2723,18 @@ static int gpu_control_escape(AsbGpuPv *s, VMBusChanReq *req)
         } else if (!m.object && !m.value && current && admission && !m.sequence &&
                    (type == ASB_GPU_CONTROL_RESERVE_SURFACE ||
                     type == ASB_GPU_CONTROL_CANCEL_SURFACE)) {
-            p->message.status = cpu_to_le32(
-                gpu_surface_admit(s->host, process, device, type, &p->admission_surface));
+            if (type == ASB_GPU_CONTROL_CANCEL_SURFACE ||
+                !(le32_to_cpu(p->admission_surface.flags) & ASB_SURFACE_EXTERNAL_HEAP)) {
+                p->message.status = cpu_to_le32(
+                    gpu_surface_admit(s->host, process, device, type, &p->admission_surface));
+            }
+#ifdef ASB_EXTERNAL_HEAPS
+        } else if (m.object && !m.value && current && admission && !m.sequence &&
+                   type == ASB_GPU_CONTROL_RESERVE_SURFACE &&
+                   (c->rpc_features & ASB_GPU_CONTROL_FEATURE_EXTERNAL_HEAP)) {
+            p->message.status = cpu_to_le32(gpu_external_heap_admit(c, p, process, device,
+                                                                  le64_to_cpu(m.object)));
+#endif
         }
     }
     if (c->pending_tail) {
@@ -3129,25 +3226,143 @@ static AsbSurfacePoolEntry *gpu_surface_entry(AsbGpuHost *host, unsigned slot)
                     slot * sizeof(AsbSurfacePoolEntry));
 }
 
+#ifdef ASB_EXTERNAL_HEAPS
+#define TYPE_ASB_GPU_EXTERNAL_RANGE "asb-gpu-external-range"
+typedef struct AsbGpuExternalRange {
+    Object parent_obj;
+    MemoryRegion memory;
+    mach_vm_address_t address;
+    uint64_t gpa, bytes;
+} AsbGpuExternalRange;
+
+typedef struct AsbGpuExternalJob {
+    AsbGpuHost *host;
+    Object *owner;
+    AsbGpuExternalRange *range;
+    mach_port_t right;
+    uint64_t epoch, client, sequence, bytes, device;
+    uint64_t first_gpa;
+    uint32_t status;
+} AsbGpuExternalJob;
+
+static GMutex gpu_external_ranges_lock;
+static GList *gpu_external_ranges;
+
+static uint64_t gpu_external_start(const AsbGpuHost *host)
+{
+    return ASB_GPUPV_MMIO_BASE + ASB_FENCE_RAM_SIZE + host->surface_bytes;
+}
+
+static bool gpu_external_capable(const AsbGpuHost *host)
+{
+    return hvf_enabled() && host->surface_bytes &&
+           host->surface_bytes <= ASB_GPUPV_MMIO_SIZE - ASB_FENCE_RAM_SIZE - 65536 &&
+           !(host->surface_bytes & 65535);
+}
+
+static void gpu_external_range_finalize(Object *obj)
+{
+    AsbGpuExternalRange *range = (AsbGpuExternalRange *)obj;
+    if (range->address) {
+        mach_vm_deallocate(mach_task_self(), range->address, range->bytes);
+    }
+    g_mutex_lock(&gpu_external_ranges_lock);
+    gpu_external_ranges = g_list_remove(gpu_external_ranges, range);
+    g_mutex_unlock(&gpu_external_ranges_lock);
+}
+
+static bool gpu_external_range_reserve(AsbGpuExternalRange *range, uint64_t first)
+{
+    const uint64_t end = ASB_GPUPV_MMIO_BASE + ASB_GPUPV_MMIO_SIZE;
+    g_mutex_lock(&gpu_external_ranges_lock);
+    GList *position = gpu_external_ranges;
+    while (position) {
+        AsbGpuExternalRange *current = position->data;
+        if (current->gpa >= first && current->gpa - first >= range->bytes) {
+            break;
+        }
+        first = MAX(first, current->gpa + current->bytes);
+        position = position->next;
+    }
+    bool fits = first < end && range->bytes <= end - first;
+    if (fits) {
+        range->gpa = first;
+        gpu_external_ranges = g_list_insert_before(gpu_external_ranges, position, range);
+    }
+    g_mutex_unlock(&gpu_external_ranges_lock);
+    return fits;
+}
+
+static void gpu_external_range_detach(void *opaque)
+{
+    AsbGpuExternalRange *range = opaque;
+    Error *err = NULL;
+    bool take_bql = !bql_locked();
+    if (take_bql) {
+        bql_lock();
+    }
+    if (hvf_external_ram_detach(&range->memory, &err)) {
+        object_unref(OBJECT(range));
+    } else {
+        warn_report_err(err);
+    }
+    if (take_bql) {
+        bql_unlock();
+    }
+}
+#endif
+
+static bool gpu_surface_external(const AsbGpuSurfaceBacking *backing)
+{
+    return (le32_to_cpu(backing->surface.flags) & ASB_SURFACE_EXTERNAL_HEAP) != 0;
+}
+
+static bool gpu_surface_gpa(const AsbGpuSurfaceBacking *backing, uint64_t *gpa)
+{
+    if (gpu_surface_external(backing)) {
+#ifdef ASB_EXTERNAL_HEAPS
+        if (backing->published && backing->external) {
+            *gpa = backing->external->gpa;
+            return true;
+        }
+#endif
+        return false;
+    }
+    *gpa = ASB_GPUPV_MMIO_BASE + ASB_FENCE_RAM_SIZE + backing->offset;
+    return true;
+}
+
 static void gpu_surface_backing_destroy(AsbGpuSurfaceBacking *backing)
 {
     AsbGpuHost *host = backing->host;
     if (backing->storage_held) {
         unsigned first = backing->offset / 65536;
         unsigned blocks = ROUND_UP(le64_to_cpu(backing->surface.bytes), 65536) / 65536;
-        if (backing->published && host->surface_ram) {
+        bool had_entry = backing->published;
+#ifdef ASB_EXTERNAL_HEAPS
+        had_entry |= backing->lease_initialized;
+#endif
+        if (had_entry && host->surface_ram) {
             /* Invalidate the key before recycling the byte range. */
             memset(gpu_surface_entry(host, backing->slot), 0, sizeof(AsbSurfacePoolEntry));
             smp_wmb();
         }
-        for (unsigned i = 0; i < blocks; i++) {
-            host->surface_blocks[first + i] = false;
+        if (!gpu_surface_external(backing)) {
+            for (unsigned i = 0; i < blocks; i++) {
+                host->surface_blocks[first + i] = false;
+            }
         }
         host->surface_slots[backing->slot] = false;
         if (backing->published && backing->shared_handle) {
             g_hash_table_remove(host->shared_surfaces, GUINT_TO_POINTER(backing->shared_handle));
         }
     }
+#ifdef ASB_EXTERNAL_HEAPS
+    if (backing->external) {
+        aio_bh_schedule_oneshot(qemu_get_aio_context(),
+                                gpu_external_range_detach, backing->external);
+    }
+#endif
     g_clear_pointer(&backing->runtime_data, g_bytes_unref);
     g_clear_pointer(&backing->resource_data, g_bytes_unref);
     g_free(backing);
@@ -3164,7 +3379,11 @@ static void gpu_surface_backing_unref(gpointer opaque)
         return;
     }
     AsbGpuHost *host = backing->host;
-    if (backing->published && host->surface_ram) {
+    bool had_entry = backing->published;
+#ifdef ASB_EXTERNAL_HEAPS
+    had_entry |= backing->lease_initialized;
+#endif
+    if (had_entry && host->surface_ram) {
         if (backing->shared_handle) {
             /* Zero Windows references closes this identity to new opens,
              * even while native GPU pins retain its physical storage. */
@@ -3269,6 +3488,7 @@ static bool gpu_surface_valid(const AsbGpuHost *host, const AsbStandardSurface *
 static AsbGpuAllocation *gpu_surface_reserve_storage(AsbGpuHost *host,
                                                      const AsbStandardSurface *description)
 {
+    bool external = (le32_to_cpu(description->flags) & ASB_SURFACE_EXTERNAL_HEAP) != 0;
     /* Event delivery can be lost during a worker disconnect after its last
      * completed import retires. The shared zero count remains authoritative.
      * Nonzero orphaned pins stay quarantined, never reset on socket loss. */
@@ -3282,14 +3502,16 @@ static AsbGpuAllocation *gpu_surface_reserve_storage(AsbGpuHost *host,
     while (slot < ASB_SURFACE_POOL_SLOTS && host->surface_slots[slot]) {
         slot++;
     }
-    for (unsigned i = first; i < host->surface_bytes / 65536; i++) {
-        run = host->surface_blocks[i] ? 0 : run + 1;
-        if (run == blocks) {
-            first = i + 1 - blocks;
-            break;
+    if (!external) {
+        for (unsigned i = first; i < host->surface_bytes / 65536; i++) {
+            run = host->surface_blocks[i] ? 0 : run + 1;
+            if (run == blocks) {
+                first = i + 1 - blocks;
+                break;
+            }
         }
     }
-    if (slot == ASB_SURFACE_POOL_SLOTS || run != blocks ||
+    if (slot == ASB_SURFACE_POOL_SLOTS || (!external && run != blocks) ||
         host->next_allocation_handle == UINT32_MAX || host->next_resource_handle == UINT32_MAX) {
         return NULL;
     }
@@ -3319,7 +3541,7 @@ static AsbGpuAllocation *gpu_surface_reserve_storage(AsbGpuHost *host,
     backing->host = host;
     backing->refs = 1;
     backing->slot = slot;
-    backing->offset = (uint64_t)first * 65536;
+    backing->offset = external ? 0 : (uint64_t)first * 65536;
     backing->surface = *description;
     backing->surface.resource_key = cpu_to_le64(host->next_allocation_handle);
     backing->surface.slot = cpu_to_le32(slot);
@@ -3327,8 +3549,10 @@ static AsbGpuAllocation *gpu_surface_reserve_storage(AsbGpuHost *host,
     a->handle = host->next_allocation_handle++;
     a->resource = host->next_resource_handle++;
     a->backing = backing;
-    for (unsigned i = 0; i < blocks; i++) {
-        host->surface_blocks[first + i] = true;
+    if (!external) {
+        for (unsigned i = 0; i < blocks; i++) {
+            host->surface_blocks[first + i] = true;
+        }
     }
     host->surface_slots[slot] = true;
     backing->storage_held = true;
@@ -3393,6 +3617,247 @@ static uint32_t gpu_surface_admit(AsbGpuHost *host, uint32_t process, uint32_t d
     surface->flags = cpu_to_le32(le32_to_cpu(surface->flags) | ASB_SURFACE_RESERVED);
     return 0;
 }
+
+#ifdef ASB_EXTERNAL_HEAPS
+static uint64_t gpu_external_cookie(const AsbStandardSurface *surface)
+{
+    return (le64_to_cpu(surface->resource_key) << 32) | le32_to_cpu(surface->slot);
+}
+
+static uint32_t gpu_external_heap_admit(AsbGpuControl *c, AsbGpuRpcCompletion *p,
+                                        uint32_t process, uint32_t device,
+                                        uint64_t native_device)
+{
+    AsbGpuHost *host = c->host;
+    AsbStandardSurface *surface = &p->admission_surface;
+    uint64_t client = le64_to_cpu(p->message.client);
+    uint64_t bytes = le64_to_cpu(surface->bytes);
+    AsbGpuRpcClient *bound = g_hash_table_lookup(c->rpc_clients, &client);
+    if (!gpu_external_capable(host) || !host->surface_ram || !bound ||
+        bound->process != process || bound->device != device ||
+        surface->magic != cpu_to_le64(ASB_STANDARD_SURFACE_MAGIC) ||
+        surface->version != cpu_to_le32(ASB_STANDARD_SURFACE_VERSION) ||
+        surface->kind != cpu_to_le32(ASB_SURFACE_KIND_BUFFER) ||
+        surface->flags != cpu_to_le32(ASB_SURFACE_EXTERNAL_HEAP) ||
+        surface->width || surface->height || surface->format || surface->row_pitch ||
+        surface->resource_key || surface->slot || surface->epoch ||
+        !bytes || (bytes & 65535)) {
+        return UINT32_C(0x80070057);
+    }
+    if (bytes > ASB_GPUPV_MMIO_BASE + ASB_GPUPV_MMIO_SIZE - gpu_external_start(host)) {
+        return UINT32_C(0x8007000e);
+    }
+    AsbGpuAllocation *a = gpu_surface_reserve_storage(host, surface);
+    if (!a) {
+        return UINT32_C(0x8007000e);
+    }
+    a->process = process;
+    a->device = a->reservation_device = device;
+    a->reservation_resource = a->resource;
+    a->backing->lease_initialized = true;
+    a->backing->access_adapter = c->adapter;
+    g_hash_table_insert(host->surface_reservations, GUINT_TO_POINTER(a->handle), a);
+    *surface = a->backing->surface;
+    surface->flags |= cpu_to_le32(ASB_SURFACE_RESERVED);
+    AsbSurfacePoolEntry *entry = gpu_surface_entry(host, a->backing->slot);
+    entry->surface = *surface;
+    entry->offset = 0;
+    __atomic_store_n(&entry->native_lease, le64_to_cpu(surface->resource_key) << 32,
+                     __ATOMIC_RELEASE);
+    p->external_heap = true;
+    p->external_device = native_device;
+    p->ready = false;
+    return 0;
+}
+
+static AsbGpuAllocation *gpu_external_reservation(AsbGpuControl *c, AsbGpuRpcCompletion *p)
+{
+    uint64_t key = le64_to_cpu(p->admission_surface.resource_key);
+    AsbGpuAllocation *a =
+        g_hash_table_lookup(c->host->surface_reservations, GUINT_TO_POINTER(key));
+    uint64_t client = le64_to_cpu(p->message.client);
+    AsbGpuRpcClient *bound = g_hash_table_lookup(c->rpc_clients, &client);
+    if (!a || !a->backing || !gpu_surface_external(a->backing) || !bound ||
+        a->process != bound->process || a->reservation_device != bound->device ||
+        a->backing->surface.resource_key != p->admission_surface.resource_key ||
+        a->backing->surface.epoch != p->admission_surface.epoch ||
+        a->backing->surface.slot != p->admission_surface.slot ||
+        a->backing->surface.bytes != p->admission_surface.bytes) {
+        return NULL;
+    }
+    return a;
+}
+
+static void gpu_external_heap_cancel_pending(AsbGpuControl *c, AsbGpuRpcCompletion *p)
+{
+    uint64_t key = le64_to_cpu(p->admission_surface.resource_key);
+    AsbGpuAllocation *a =
+        g_hash_table_lookup(c->host->surface_reservations, GUINT_TO_POINTER(key));
+    if (a && a->backing && gpu_surface_external(a->backing) &&
+        a->backing->surface.epoch == p->admission_surface.epoch) {
+        g_hash_table_remove(c->host->surface_reservations, GUINT_TO_POINTER(key));
+    }
+}
+
+static AsbGpuRpcCompletion *gpu_external_find_pending(AsbGpuControl *c, uint64_t epoch,
+                                                       uint64_t client, uint64_t sequence,
+                                                       uint64_t bytes, uint64_t device)
+{
+    for (AsbGpuRpcCompletion *p = c->pending; p; p = p->next) {
+        if (p->external_heap && !p->ready && p->dispatched &&
+            le64_to_cpu(p->message.epoch) == epoch && le64_to_cpu(p->message.client) == client &&
+            gpu_external_cookie(&p->admission_surface) == sequence &&
+            le64_to_cpu(p->admission_surface.bytes) == bytes && p->external_device == device) {
+            return p;
+        }
+    }
+    return NULL;
+}
+
+static void gpu_external_job_release(void *opaque)
+{
+    AsbGpuExternalJob *job = opaque;
+    bool take_bql = !bql_locked();
+    if (take_bql) {
+        bql_lock();
+    }
+    if (job->range) {
+        gpu_external_range_detach(job->range);
+    }
+    object_unref(job->owner);
+    if (take_bql) {
+        bql_unlock();
+    }
+    g_free(job);
+}
+
+static void gpu_external_job_complete(void *opaque)
+{
+    AsbGpuExternalJob *job = opaque;
+    AsbGpuHost *host = job->host;
+    AsbGpuControl *c = host->controls[1];
+    if (!qatomic_read(&host->stopping) && c && c->epoch == job->epoch &&
+        (c->rpc_features & ASB_GPU_CONTROL_FEATURE_EXTERNAL_HEAP)) {
+        AsbGpuRpcCompletion *p = gpu_external_find_pending(c, job->epoch, job->client,
+                                                            job->sequence, job->bytes, job->device);
+        if (p && p->external_mapping) {
+            AsbGpuAllocation *a = gpu_external_reservation(c, p);
+            uint32_t status = job->status;
+            if (!a) {
+                status = ASB_GPU_CONTROL_DEVICE_REMOVED;
+            } else if (!status && !a->backing->external) {
+                a->backing->external = g_steal_pointer(&job->range);
+            } else if (!status) {
+                status = UINT32_C(0x80070057);
+            }
+            p->message.status = cpu_to_le32(status);
+            p->ready = true;
+            gpu_control_flush(host);
+        }
+    }
+    aio_bh_schedule_oneshot(qemu_get_aio_context(), gpu_external_job_release, job);
+}
+
+static void gpu_external_job_map(void *opaque)
+{
+    AsbGpuExternalJob *job = opaque;
+    bool take_bql = !bql_locked();
+    if (take_bql) {
+        bql_lock();
+    }
+    job->status = ASB_GPU_CONTROL_DEVICE_REMOVED;
+    if (!qatomic_read(&job->host->stopping)) {
+        AsbGpuExternalRange *range =
+            (AsbGpuExternalRange *)object_new(TYPE_ASB_GPU_EXTERNAL_RANGE);
+        range->bytes = job->bytes;
+        job->status = UINT32_C(0x8007000e);
+        if (gpu_external_range_reserve(range, job->first_gpa)) {
+            const vm_prot_t prot = VM_PROT_READ | VM_PROT_WRITE;
+            kern_return_t rc = mach_vm_map(mach_task_self(), &range->address, range->bytes,
+                65535, VM_FLAGS_ANYWHERE, job->right, 0, false, prot, prot, VM_INHERIT_NONE);
+            if (rc == KERN_SUCCESS) {
+                g_autofree char *name = g_strdup_printf("asb-gpu-external-%" PRIx64, range->gpa);
+                memory_region_init_ram_ptr(&range->memory, OBJECT(range), name, range->bytes,
+                                           (void *)(uintptr_t)range->address);
+                Error *err = NULL;
+                if (hvf_external_ram_attach(&range->memory, range->gpa, &err)) {
+                    job->range = range;
+                    job->status = 0;
+                } else {
+                    warn_report_err(err);
+                }
+            } else {
+                warn_report("GPU-PV external heap memory entry could not map: 0x%x", rc);
+            }
+        }
+        if (!job->range) {
+            object_unref(OBJECT(range));
+        }
+    }
+    mach_port_deallocate(mach_task_self(), job->right);
+    if (take_bql) {
+        bql_unlock();
+    }
+    aio_bh_schedule_oneshot(job->host->ctx, gpu_external_job_complete, job);
+}
+
+static bool gpu_external_heap_result(AsbGpuControl *c, const AsbGpuControlMessage *m)
+{
+    if (!(c->rpc_features & ASB_GPU_CONTROL_FEATURE_EXTERNAL_HEAP) || !m->client ||
+        !m->sequence || !m->object || !m->value ||
+        (m->status && !(le32_to_cpu(m->status) & UINT32_C(0x80000000)))) {
+        return false;
+    }
+    const uint64_t epoch = le64_to_cpu(m->epoch), client = le64_to_cpu(m->client);
+    const uint64_t sequence = le64_to_cpu(m->sequence), bytes = le64_to_cpu(m->value);
+    const uint64_t device = le64_to_cpu(m->object);
+    mach_port_t right = MACH_PORT_NULL;
+    if (!m->status) {
+        right = asb_gpu_rendezvous_receive_external(epoch, client, sequence, bytes,
+                                                     &c->external_peer, sizeof(c->external_peer));
+        if (!MACH_PORT_VALID(right)) {
+            return false;
+        }
+    }
+    AsbGpuRpcCompletion *p = gpu_external_find_pending(c, epoch, client, sequence, bytes, device);
+    if (!p || p->external_mapping) {
+        if (MACH_PORT_VALID(right)) {
+            mach_port_deallocate(mach_task_self(), right);
+        }
+        return !p;
+    }
+    if (!gpu_external_reservation(c, p) || m->status) {
+        if (MACH_PORT_VALID(right)) {
+            mach_port_deallocate(mach_task_self(), right);
+        }
+        p->message.status = m->status ? m->status :
+            cpu_to_le32(ASB_GPU_CONTROL_DEVICE_REMOVED);
+        p->ready = true;
+        gpu_control_flush(c->host);
+        return true;
+    }
+    AsbGpuExternalJob *job = g_try_new0(AsbGpuExternalJob, 1);
+    if (!job) {
+        mach_port_deallocate(mach_task_self(), right);
+        p->message.status = cpu_to_le32(UINT32_C(0x8007000e));
+        p->ready = true;
+        gpu_control_flush(c->host);
+        return true;
+    }
+    p->external_mapping = true;
+    job->host = c->host;
+    job->owner = object_ref(c->host->external_owner);
+    job->right = right;
+    job->epoch = epoch;
+    job->client = client;
+    job->sequence = sequence;
+    job->bytes = bytes;
+    job->device = device;
+    job->first_gpa = gpu_external_start(c->host);
+    aio_bh_schedule_oneshot(qemu_get_aio_context(), gpu_external_job_map, job);
+    return true;
+}
+#endif
 
 static void gpu_surface_release(AsbGpuHost *host, AsbGpuAllocation *allocation)
 {
@@ -3493,6 +3958,16 @@ static unsigned gpu_surface_create(AsbGpuPv *s, VMBusChanReq *req, const uint8_t
         if (memcmp(&description, &expected, sizeof(expected))) {
             return 0;
         }
+        if (gpu_surface_external(a->backing)) {
+#ifdef ASB_EXTERNAL_HEAPS
+            if (a->reservation_device != device || !a->backing->external ||
+                (flags & (2u | 0x20u))) {
+                return 0;
+            }
+#else
+            return 0;
+#endif
+        }
     } else {
         if (!gpu_surface_valid(host, &description)) {
             return 0;
@@ -3522,13 +3997,16 @@ static unsigned gpu_surface_create(AsbGpuPv *s, VMBusChanReq *req, const uint8_t
                                  : g_bytes_new(NULL, 0);
     backing->surface.flags = cpu_to_le32((le32_to_cpu(description.flags) & ~ASB_SURFACE_RESERVED) |
                                          (flags & 0x20 ? ASB_SURFACE_EXISTING_SYSMEM : 0));
-    bool measure_zero = trace_event_get_state(TRACE_ASB_GPUPV_ALLOCATION_ZERO);
-    int64_t zero_start = measure_zero ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
-    memset(host->surface_ram + backing->offset, 0, le64_to_cpu(description.bytes));
-    memory_region_set_dirty(host->surface_memory, backing->offset, le64_to_cpu(description.bytes));
-    if (measure_zero) {
-        trace_asb_gpupv_allocation_zero(a->handle, le64_to_cpu(description.bytes),
-                                        qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - zero_start);
+    if (!gpu_surface_external(backing)) {
+        bool measure_zero = trace_event_get_state(TRACE_ASB_GPUPV_ALLOCATION_ZERO);
+        int64_t zero_start = measure_zero ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
+        memset(host->surface_ram + backing->offset, 0, le64_to_cpu(description.bytes));
+        memory_region_set_dirty(host->surface_memory, backing->offset,
+                                le64_to_cpu(description.bytes));
+        if (measure_zero) {
+            trace_asb_gpupv_allocation_zero(a->handle, le64_to_cpu(description.bytes),
+                                            qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - zero_start);
+        }
     }
     /* dxgkvmb_command_createallocation_return, ARM64 natural alignment:
      * 16-byte header, 72-byte allocinfo, then the returned private data. */
@@ -3570,13 +4048,17 @@ static void gpu_surface_commit(AsbGpuHost *host, AsbGpuAllocation *a)
     AsbGpuSurfaceBacking *backing = a->backing;
     if (!backing->published) {
         AsbSurfacePoolEntry *entry = gpu_surface_entry(host, backing->slot);
-        entry->surface = backing->surface;
-        entry->surface.resource_key = 0;
-        entry->offset = cpu_to_le64(backing->offset);
-        __atomic_store_n(&entry->native_lease, le64_to_cpu(backing->surface.resource_key) << 32,
-                         __ATOMIC_RELEASE);
-        smp_wmb();
-        entry->surface.resource_key = backing->surface.resource_key;
+        if (gpu_surface_external(backing)) {
+            __atomic_store_n(&entry->surface.flags, backing->surface.flags, __ATOMIC_RELEASE);
+        } else {
+            entry->surface = backing->surface;
+            entry->surface.resource_key = 0;
+            entry->offset = cpu_to_le64(backing->offset);
+            __atomic_store_n(&entry->native_lease, le64_to_cpu(backing->surface.resource_key) << 32,
+                             __ATOMIC_RELEASE);
+            smp_wmb();
+            entry->surface.resource_key = backing->surface.resource_key;
+        }
         smp_wmb();
         backing->published = true;
         if (backing->shared_handle) {
@@ -3725,7 +4207,9 @@ static int gpu_control_surface(AsbGpuPv *s, VMBusChanReq *req)
             return 0;
         }
         AsbGpuAllocation *a = gpu_surface_lookup(s->host, process, device, 0, ldl_le_p(data + 28));
-        if (!a || a->released || !a->backing || a->backing->flags & 0x20) {
+        uint64_t gpa;
+        if (!a || a->released || !a->backing || a->backing->flags & 0x20 ||
+            !gpu_surface_gpa(a->backing, &gpa)) {
             return 0;
         }
         candidate.surfaces[0] = a->backing;
@@ -3739,8 +4223,7 @@ static int gpu_control_surface(AsbGpuPv *s, VMBusChanReq *req)
         candidate.dispatched = true;
         candidate.ready = status && status != STATUS_PENDING;
         candidate.reply_bytes = candidate.ready ? 4 : 16;
-        stq_le_p(candidate.surface_reply + 8,
-                 ASB_GPUPV_MMIO_BASE + ASB_FENCE_RAM_SIZE + a->backing->offset);
+        stq_le_p(candidate.surface_reply + 8, gpa);
         a->backing->refs++;
     } else {
         candidate.blit = true;
@@ -3762,6 +4245,7 @@ static int gpu_control_surface(AsbGpuPv *s, VMBusChanReq *req)
         if (!context || context->device != device || context->process != process || !source ||
             !destination || source->released || destination->released || !source->backing ||
             !destination->backing || source->backing == destination->backing ||
+            gpu_surface_external(source->backing) || gpu_surface_external(destination->backing) ||
             !gpu_blit_rect_valid(data + 40, le32_to_cpu(source->backing->surface.width),
                                  le32_to_cpu(source->backing->surface.height)) ||
             !gpu_blit_rect_valid(data + 56, le32_to_cpu(destination->backing->surface.width),
@@ -3900,9 +4384,13 @@ static unsigned gpu_surface_access(AsbGpuPv *s, VMBusChanReq *req, const uint8_t
     }
     *status = 0;
     if (command == 23) {
-        stq_le_p(response + 8, ASB_GPUPV_MMIO_BASE + ASB_FENCE_RAM_SIZE + a->backing->offset);
-        trace_asb_gpupv_allocation_lock(a->handle, ASB_GPUPV_MMIO_BASE + ASB_FENCE_RAM_SIZE +
-                                                       a->backing->offset);
+        uint64_t gpa;
+        if (!gpu_surface_gpa(a->backing, &gpa)) {
+            *status = STATUS_NOT_SUPPORTED;
+            goto done;
+        }
+        stq_le_p(response + 8, gpa);
+        trace_asb_gpupv_allocation_lock(a->handle, gpa);
         return 16;
     }
 done:
@@ -3988,7 +4476,8 @@ static unsigned gpu_surface_set_sysmem(AsbGpuPv *s, VMBusChanReq *req, const uin
     }
     AsbGpuAllocation *a = gpu_surface_lookup(s->host, ldl_le_p(data + 8), ldl_le_p(data + 24), 0,
                                              ldl_le_p(data + 28));
-    if (!a || a->released || !(a->backing->flags & 0x20) || a->gpadl || !ldl_le_p(data + 32)) {
+    if (!a || a->released || !(a->backing->flags & 0x20) ||
+        gpu_surface_external(a->backing) || a->gpadl || !ldl_le_p(data + 32)) {
         goto done;
     }
     *pending = vmbus_get_gpadl(req->chan, ldl_le_p(data + 32));
@@ -6064,6 +6553,9 @@ static void gpu_realize(VMBusDevice *dev, Error **errp)
                     ASB_SURFACE_POOL_FEATURE_DYNAMIC_MEMORY_BUDGET |
                     ASB_SURFACE_POOL_FEATURE_BUDGET_CHANGE | ASB_SURFACE_POOL_FEATURE_FP16 |
                     ASB_SURFACE_POOL_FEATURE_RGB10A2 |
+#ifdef ASB_EXTERNAL_HEAPS
+                    (gpu_external_capable(s->host) ? ASB_SURFACE_POOL_FEATURE_EXTERNAL_HEAP : 0) |
+#endif
                     (qatomic_read(&gpu_clock_source) ? ASB_SURFACE_POOL_FEATURE_CLOCK_CONTROL : 0));
     smp_wmb();
     header->magic = cpu_to_le64(ASB_SURFACE_POOL_MAGIC);
@@ -6223,6 +6715,9 @@ void asb_gpupv_create(VMBus *bus, Object *parent)
     DeviceState *adapter = qdev_new(TYPE_ASB_GPUPV_ADAPTER);
     AsbGpuHost *host = g_new0(AsbGpuHost, 1);
     host->refs = 2;
+#ifdef ASB_EXTERNAL_HEAPS
+    host->external_owner = OBJECT(global);
+#endif
     host->iothread = iothread_create("asb-gpupv", &error_fatal);
     host->ctx = iothread_get_aio_context(host->iothread);
     host->next_fence_handle = 0x41000001;
@@ -6282,6 +6777,12 @@ void asb_gpupv_create(VMBus *bus, Object *parent)
 }
 
 static const TypeInfo gpu_types[] = {
+#ifdef ASB_EXTERNAL_HEAPS
+    {.name = TYPE_ASB_GPU_EXTERNAL_RANGE,
+     .parent = TYPE_OBJECT,
+     .instance_size = sizeof(AsbGpuExternalRange),
+     .instance_finalize = gpu_external_range_finalize},
+#endif
     {.name = TYPE_ASB_GPUPV,
      .parent = TYPE_VMBUS_DEVICE,
      .abstract = true,

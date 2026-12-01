@@ -40,6 +40,8 @@ void hvf_nested_virt_enable(bool nested_virt);
 bool hvf_anon_ram_supported(void);
 void *hvf_anon_ram_alloc(size_t size, Error **errp);
 void hvf_anon_ram_free(void *memory, size_t size);
+bool hvf_external_ram_attach(MemoryRegion *mr, hwaddr gpa, Error **errp);
+bool hvf_external_ram_detach(MemoryRegion *mr, Error **errp);
 
 #define TYPE_HVF_ACCEL ACCEL_CLASS_NAME("hvf")
 

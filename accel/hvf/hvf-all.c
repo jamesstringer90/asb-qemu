@@ -10,14 +10,19 @@
 
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
+#include "qemu/main-loop.h"
 #include "qapi/error.h"
 #include "qapi/qapi-visit-common.h"
 #include "accel/accel-ops.h"
 #include "exec/cpu-common.h"
+#include "migration/blocker.h"
+#include "migration/vmstate.h"
 #include "system/address-spaces.h"
 #include "system/memory.h"
 #include "system/hvf.h"
 #include "system/hvf_int.h"
+#include "system/ramblock.h"
+#include "system/runstate.h"
 #include <Hypervisor/hv_vm_allocate.h>
 #include "qapi/error.h"
 #include "hw/core/cpu.h"
@@ -28,6 +33,26 @@ bool hvf_allowed;
 bool hvf_kernel_irqchip;
 bool hvf_nested_virt;
 static bool hvf_kernel_irqchip_override;
+
+typedef enum HVFExternalRAMState {
+    HVF_EXTERNAL_RAM_ATTACHING,
+    HVF_EXTERNAL_RAM_ATTACHED,
+    HVF_EXTERNAL_RAM_DETACHING,
+    HVF_EXTERNAL_RAM_DETACHED,
+} HVFExternalRAMState;
+
+typedef struct HVFExternalRAM {
+    hwaddr gpa;
+    uint64_t size;
+    HVFExternalRAMState state;
+} HVFExternalRAM;
+
+static GHashTable *hvf_external_ram;
+static Error *hvf_external_ram_migration_blocker;
+static const VMStateDescription vmstate_hvf_external_ram = {
+    .name = "hvf-external-ram",
+    .unmigratable = true,
+};
 
 void hvf_nested_virt_enable(bool nested_virt)
 {
@@ -123,6 +148,22 @@ void hvf_unprotect_dirty_range(hwaddr addr, size_t size)
                      HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC);
 }
 
+static hv_return_t hvf_map_range(void *mem, hwaddr gpa, size_t size,
+                                hv_memory_flags_t flags)
+{
+    trace_hvf_vm_map(gpa, size, mem, flags,
+                     flags & HV_MEMORY_READ ? 'R' : '-',
+                     flags & HV_MEMORY_WRITE ? 'W' : '-',
+                     flags & HV_MEMORY_EXEC ? 'X' : '-');
+    return hv_vm_map(mem, gpa, size, flags);
+}
+
+static hv_return_t hvf_unmap_range(hwaddr gpa, size_t size)
+{
+    trace_hvf_vm_unmap(gpa, size);
+    return hv_vm_unmap(gpa, size);
+}
+
 static void hvf_set_phys_mem(MemoryRegionSection *section, bool add)
 {
     MemoryRegion *area = section->mr;
@@ -153,8 +194,7 @@ static void hvf_set_phys_mem(MemoryRegionSection *section, bool add)
     }
 
     if (!add) {
-        trace_hvf_vm_unmap(gpa, size);
-        ret = hv_vm_unmap(gpa, size);
+        ret = hvf_unmap_range(gpa, size);
         assert_hvf_ok(ret);
         return;
     }
@@ -162,12 +202,183 @@ static void hvf_set_phys_mem(MemoryRegionSection *section, bool add)
     flags = HV_MEMORY_READ | HV_MEMORY_EXEC | (writable ? HV_MEMORY_WRITE : 0);
     mem = memory_region_get_ram_ptr(area) + section->offset_within_region;
 
-    trace_hvf_vm_map(gpa, size, mem, flags,
-                     flags & HV_MEMORY_READ ?  'R' : '-',
-                     flags & HV_MEMORY_WRITE ? 'W' : '-',
-                     flags & HV_MEMORY_EXEC ?  'X' : '-');
-    ret = hv_vm_map(mem, gpa, size, flags);
+    ret = hvf_map_range(mem, gpa, size, flags);
     assert_hvf_ok(ret);
+}
+
+static bool hvf_external_ram_disjoint(MemoryRegion *root, hwaddr gpa,
+                                      uint64_t size)
+{
+    Int128 start = int128_make64(gpa);
+    Int128 end = int128_add(start, int128_make64(size));
+    MemoryRegion *other;
+
+    if (!root || root != address_space_memory.root || root->container ||
+        root->addr || !root->enabled || root->alias || root->terminates ||
+        int128_lt(root->size, end)) {
+        return false;
+    }
+
+    QTAILQ_FOREACH(other, &root->subregions, subregions_link) {
+        Int128 other_start = int128_make64(other->addr);
+        Int128 other_end = int128_add(other_start, other->size);
+
+        if (int128_nz(other->size) && int128_lt(start, other_end) &&
+            int128_lt(other_start, end)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool hvf_external_ram_block_migration(Error **errp)
+{
+    error_setg(&hvf_external_ram_migration_blocker,
+               "HVF external RAM cannot be saved, restored or migrated");
+    if (migrate_add_blocker(&hvf_external_ram_migration_blocker, errp)) {
+        return false;
+    }
+    if (vmstate_register_with_alias_id(NULL, 0, &vmstate_hvf_external_ram,
+                                       NULL, -1, 0, errp)) {
+        migrate_del_blocker(&hvf_external_ram_migration_blocker);
+        return false;
+    }
+    return true;
+}
+
+static void hvf_external_ram_unblock_migration(void)
+{
+    vmstate_unregister(NULL, &vmstate_hvf_external_ram, NULL);
+    migrate_del_blocker(&hvf_external_ram_migration_blocker);
+}
+
+static bool hvf_external_ram_section_matches(const MemoryRegionSection *section,
+                                             const HVFExternalRAM *entry)
+{
+    return !section->offset_within_region && !section->readonly &&
+           section->offset_within_address_space == entry->gpa &&
+           int128_eq(section->size, int128_make64(entry->size));
+}
+
+bool hvf_external_ram_attach(MemoryRegion *mr, hwaddr gpa, Error **errp)
+{
+    MemoryRegion *root = get_system_memory();
+    size_t page_size = qemu_real_host_page_size();
+    hv_return_t ret;
+    uint64_t size;
+    void *mem;
+    g_autofree HVFExternalRAM *entry = NULL;
+    HVFExternalRAM *mapped;
+    bool first;
+
+    assert(bql_locked());
+    if (!hvf_enabled() || !hvf_state || memory_region_transaction_in_progress() ||
+        runstate_check(RUN_STATE_INMIGRATE) ||
+        runstate_check(RUN_STATE_RESTORE_VM)) {
+        error_setg(errp, "HVF external RAM cannot be attached in this state");
+        return false;
+    }
+    if (!mr || !mr->owner || !mr->ram || !mr->terminates || !mr->enabled ||
+        mr->alias || memory_region_is_mapped(mr) || mr->ram_device ||
+        mr->readonly || mr->rom_device || mr->nonvolatile ||
+        !QTAILQ_EMPTY(&mr->subregions) || !mr->ram_block ||
+        mr->ram_block->mr != mr || mr->ram_block->flags != RAM_PREALLOC ||
+        memory_region_get_dirty_log_mask(mr)) {
+        error_setg(errp,
+                   "HVF external RAM needs a detached writable RAM pointer region");
+        return false;
+    }
+
+    size = memory_region_size(mr);
+    mem = memory_region_get_ram_ptr(mr);
+    if (!mem || !size || (size_t)size != size || gpa > UINT64_MAX - size ||
+        (uintptr_t)mem > UINTPTR_MAX - size ||
+        size != mr->ram_block->used_length ||
+        !QEMU_IS_ALIGNED((uintptr_t)mem, page_size) ||
+        !QEMU_IS_ALIGNED(gpa, page_size) || !QEMU_IS_ALIGNED(size, page_size) ||
+        !hvf_external_ram_disjoint(root, gpa, size)) {
+        error_setg(errp,
+                   "HVF external RAM needs a whole aligned, unused GPA range");
+        return false;
+    }
+
+    if (!hvf_external_ram) {
+        hvf_external_ram = g_hash_table_new_full(g_direct_hash, g_direct_equal,
+                                                 NULL, g_free);
+    }
+    first = !g_hash_table_size(hvf_external_ram);
+    entry = g_new0(HVFExternalRAM, 1);
+    entry->state = HVF_EXTERNAL_RAM_ATTACHING;
+    entry->gpa = gpa;
+    entry->size = size;
+    if (first && !hvf_external_ram_block_migration(errp)) {
+        return false;
+    }
+
+    ret = hvf_map_range(mem, gpa, size,
+                        HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC);
+    if (ret != HV_SUCCESS) {
+        if (first) {
+            hvf_external_ram_unblock_migration();
+        }
+        error_setg(errp, "Cannot map HVF external RAM at 0x%" HWADDR_PRIx
+                   ": %s (0x%x)", gpa, hvf_return_string(ret), ret);
+        return false;
+    }
+
+    memory_region_ref(mr);
+    mapped = g_steal_pointer(&entry);
+    g_hash_table_insert(hvf_external_ram, mr, mapped);
+    memory_region_add_subregion(root, gpa, mr);
+    assert(mapped->state == HVF_EXTERNAL_RAM_ATTACHED);
+    return true;
+}
+
+bool hvf_external_ram_detach(MemoryRegion *mr, Error **errp)
+{
+    MemoryRegion *root = get_system_memory();
+    HVFExternalRAM *entry;
+    MemoryRegionSection section;
+    hv_return_t ret;
+    bool matches;
+
+    assert(bql_locked());
+    if (!hvf_enabled() || !hvf_state || memory_region_transaction_in_progress()) {
+        error_setg(errp, "HVF external RAM cannot be detached in this state");
+        return false;
+    }
+    entry = hvf_external_ram ? g_hash_table_lookup(hvf_external_ram, mr) : NULL;
+    if (!entry || entry->state != HVF_EXTERNAL_RAM_ATTACHED ||
+        mr->container != root || mr->mapped_via_alias || mr->addr != entry->gpa) {
+        error_setg(errp, "HVF external RAM is not attached as a whole region");
+        return false;
+    }
+
+    section = memory_region_find(root, entry->gpa, entry->size);
+    matches = section.mr == mr &&
+              hvf_external_ram_section_matches(&section, entry);
+    memory_region_unref(section.mr);
+    if (!matches) {
+        error_setg(errp, "HVF external RAM topology changed while attached");
+        return false;
+    }
+
+    ret = hvf_unmap_range(entry->gpa, entry->size);
+    if (ret != HV_SUCCESS) {
+        error_setg(errp, "Cannot unmap HVF external RAM at 0x%" HWADDR_PRIx
+                   ": %s (0x%x)", entry->gpa, hvf_return_string(ret), ret);
+        return false;
+    }
+
+    entry->state = HVF_EXTERNAL_RAM_DETACHING;
+    memory_region_del_subregion(root, mr);
+    assert(entry->state == HVF_EXTERNAL_RAM_DETACHED);
+    g_hash_table_remove(hvf_external_ram, mr);
+    if (!g_hash_table_size(hvf_external_ram)) {
+        hvf_external_ram_unblock_migration();
+    }
+    memory_region_unref(mr);
+    return true;
 }
 
 static void hvf_log_start(MemoryListener *listener,
@@ -205,12 +416,30 @@ static void hvf_log_clear(MemoryListener *listener,
 static void hvf_region_add(MemoryListener *listener,
                            MemoryRegionSection *section)
 {
+    HVFExternalRAM *entry = hvf_external_ram ?
+        g_hash_table_lookup(hvf_external_ram, section->mr) : NULL;
+
+    if (entry) {
+        assert(entry->state == HVF_EXTERNAL_RAM_ATTACHING);
+        assert(hvf_external_ram_section_matches(section, entry));
+        entry->state = HVF_EXTERNAL_RAM_ATTACHED;
+        return;
+    }
     hvf_set_phys_mem(section, true);
 }
 
 static void hvf_region_del(MemoryListener *listener,
                            MemoryRegionSection *section)
 {
+    HVFExternalRAM *entry = hvf_external_ram ?
+        g_hash_table_lookup(hvf_external_ram, section->mr) : NULL;
+
+    if (entry) {
+        assert(entry->state == HVF_EXTERNAL_RAM_DETACHING);
+        assert(hvf_external_ram_section_matches(section, entry));
+        entry->state = HVF_EXTERNAL_RAM_DETACHED;
+        return;
+    }
     hvf_set_phys_mem(section, false);
 }
 

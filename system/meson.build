@@ -39,3 +39,6 @@ system_ss.add(when: 'CONFIG_DEVICE_TREE',
 if host_os == 'linux'
   system_ss.add(files('async-teardown.c'))
 endif
+if host_os == 'darwin'
+  system_ss.add(files('asb-gpu-rendezvous.c'))
+endif

@@ -39,6 +39,7 @@
 
 #ifdef CONFIG_DARWIN
 #include <CoreFoundation/CoreFoundation.h>
+#include "hw/hyperv/asb-mach-rendezvous.h"
 #endif
 
 static void *qemu_default_main(void *opaque)
@@ -68,6 +69,13 @@ int (*qemu_main)(void) = os_darwin_cfrunloop_main;
 
 int main(int argc, char **argv)
 {
+#ifdef CONFIG_DARWIN
+    if (argc == 2 && !strcmp(argv[1], ASB_GPU_RENDEZVOUS_VERSION_ARG)) {
+        fputs(ASB_GPU_RENDEZVOUS_VERSION_TEXT, stdout);
+        return 0;
+    }
+    asb_gpu_rendezvous_prepare();
+#endif
     qemu_init(argc, argv);
 
     /*

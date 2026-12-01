@@ -1143,6 +1143,12 @@ void memory_region_transaction_begin(void)
     ++memory_region_transaction_depth;
 }
 
+bool memory_region_transaction_in_progress(void)
+{
+    assert(bql_locked());
+    return memory_region_transaction_depth != 0;
+}
+
 void memory_region_transaction_commit(void)
 {
     AddressSpace *as;
