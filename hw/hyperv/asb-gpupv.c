@@ -3255,7 +3255,7 @@ static bool gpu_surface_valid(const AsbGpuHost *host, const AsbStandardSurface *
            (kind == 1 || kind == 2 || staging) && width && width <= 16384 &&
            height && height <= 16384 &&
            (staging ? format == 88
-                    : format == 87 || format == 28 || format == 88 || format == 10 ||
+                    : format == 87 || format == 28 || format == 88 || format == 10 || format == 24 ||
                           (kind == 1 && (format == 49 || format == 61))) &&
            le32_to_cpu(v->row_pitch) == pitch && le64_to_cpu(v->bytes) == bytes &&
            bytes <= ASB_STANDARD_SURFACE_MAX_BYTES && !v->resource_key &&
@@ -3555,6 +3555,7 @@ static unsigned gpu_surface_create(AsbGpuPv *s, VMBusChanReq *req, const uint8_t
                             : le32_to_cpu(description.format) == 49                  ? 91
                             : le32_to_cpu(description.format) == 61                  ? 92
                             : le32_to_cpu(description.format) == 10                  ? 113
+                            : le32_to_cpu(description.format) == 24                  ? 31
                                                                                      : 32);
     stl_le_p(response + 64, 60);
     stl_le_p(response + 68, 1);
@@ -5010,6 +5011,7 @@ static unsigned gpu_response(AsbGpuPv *s, VMBusChanReq *req, uint8_t response[AS
         uint32_t format = staging ? 22 : ldl_le_p(data + *offset + 48);
         uint32_t dxgi = staging ? 88 : format == 21 ? 87 : format == 22 ? 88 : format == 32 ? 28
                                       : format == 113 ? 10
+                                      : format == 31 ? 24
                                       : type == 1 && format == 91 ? 49
                                       : type == 1 && format == 92 ? 61 : 0;
         uint64_t pitch = ROUND_UP((uint64_t)width * asb_surface_format_bytes(dxgi), 256);
@@ -6061,6 +6063,7 @@ static void gpu_realize(VMBusDevice *dev, Error **errp)
                     ASB_SURFACE_POOL_FEATURE_BGRX_PRIMARY | ASB_SURFACE_POOL_FEATURE_RG_SHARED |
                     ASB_SURFACE_POOL_FEATURE_DYNAMIC_MEMORY_BUDGET |
                     ASB_SURFACE_POOL_FEATURE_BUDGET_CHANGE | ASB_SURFACE_POOL_FEATURE_FP16 |
+                    ASB_SURFACE_POOL_FEATURE_RGB10A2 |
                     (qatomic_read(&gpu_clock_source) ? ASB_SURFACE_POOL_FEATURE_CLOCK_CONTROL : 0));
     smp_wmb();
     header->magic = cpu_to_le64(ASB_SURFACE_POOL_MAGIC);
