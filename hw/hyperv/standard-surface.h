@@ -21,9 +21,12 @@
 #define ASB_SURFACE_POOL_FEATURE_CLOCK_CONTROL 32u
 #define ASB_SURFACE_POOL_FEATURE_DYNAMIC_MEMORY_BUDGET 64u
 #define ASB_SURFACE_POOL_FEATURE_BUDGET_CHANGE 128u
+#define ASB_SURFACE_POOL_FEATURE_FP16 256u
 static inline uint32_t asb_surface_format_bytes(uint32_t format)
 {
     switch (format) {
+    case 10:
+        return 8;
     case 61:
         return 1;
     case 49:
