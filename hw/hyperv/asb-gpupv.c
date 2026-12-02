@@ -47,6 +47,9 @@
 #define DXG_DDI_QUERY_ADAPTER_INFO 3
 #define DXG_CREATE_CONTEXT 6
 #define DXG_DESTROY_CONTEXT 7
+#define DXG_CONTEXT_FLAG_DISABLE_GPU_TIMEOUT UINT32_C(4)
+#define DXG_CONTEXT_FLAG_SYNCHRONIZATION_ONLY UINT32_C(8)
+#define DXG_CONTEXT_SUPPORTED_FLAGS (DXG_CONTEXT_FLAG_DISABLE_GPU_TIMEOUT | DXG_CONTEXT_FLAG_SYNCHRONIZATION_ONLY)
 #define DXG_CREATE_SYNC_OBJECT 8
 #define DXG_CREATE_PAGING_QUEUE 9
 #define DXG_DESTROY_PAGING_QUEUE 10
@@ -1069,7 +1072,7 @@ static uint32_t gpu_deferred_context(AsbGpuHost *host, AsbGpuDeferredSignal *can
                                      AsbGpuContext *context)
 {
     if (!context || context->native_failed || context->process != candidate->process ||
-        (context->flags != 0 && context->flags != 8)) {
+        (context->flags & ~DXG_CONTEXT_SUPPORTED_FLAGS)) {
         return STATUS_INVALID_PARAMETER;
     }
     if (!context->native_queue) {
@@ -2796,7 +2799,7 @@ static bool gpu_control_gpu_wait(AsbGpuPv *s, VMBusChanReq *req)
     AsbGpuControl *c = gpu_adapter_control(s);
     AsbGpuContext *context = g_hash_table_lookup(host->contexts, GUINT_TO_POINTER(handle));
     if (!c || !c->epoch || c->connection < 0 || !context || context->native_failed || context->adapter != c->adapter ||
-        context->process != process || (context->flags != 0 && context->flags != 8) || !count ||
+        context->process != process || (context->flags & ~DXG_CONTEXT_SUPPORTED_FLAGS) || !count ||
         count > 32 || data[32] > 1 || (data[32] && count != 1) ||
         (length != 40 + count * 12 && length != ROUND_UP(40 + count * 12, 8)) ||
         c->pending_count == ASB_GPU_CONTROL_MAX_PENDING || c->wait_ticket == UINT64_MAX ||
@@ -4601,7 +4604,8 @@ static unsigned gpu_present_response(AsbGpuPv *s, VMBusChanReq *req, const uint8
     uint32_t process = ldl_le_p(data + 8), handle = ldl_le_p(data + 24);
     AsbGpuContext *context = g_hash_table_lookup(host->contexts, GUINT_TO_POINTER(handle));
     uint64_t queue = ldq_le_p(data + 32), token = ldq_le_p(data + 40);
-    if (!context || context->native_failed || context->adapter != gpu_adapter_index(s) || context->process != process || context->flags ||
+    if (!context || context->native_failed || context->adapter != gpu_adapter_index(s) || context->process != process ||
+        (context->flags & DXG_CONTEXT_FLAG_SYNCHRONIZATION_ONLY) ||
         !queue || !token) {
         goto done;
     }
@@ -4811,7 +4815,7 @@ static unsigned gpu_response(AsbGpuPv *s, VMBusChanReq *req, uint8_t response[AS
             AsbGpuContext *context =
                 g_hash_table_lookup(s->host->contexts, GUINT_TO_POINTER(handle));
             if (context && context->process == process && in_process <= 1 &&
-                (context->flags == 0 || context->flags == 8)) {
+                !(context->flags & ~DXG_CONTEXT_SUPPORTED_FLAGS)) {
                 *status = priority == 0 ? 0 : STATUS_NOT_SUPPORTED;
             }
             trace_asb_gpupv_context_priority(handle, process, set, in_process, priority, *status);
@@ -4967,7 +4971,7 @@ static unsigned gpu_response(AsbGpuPv *s, VMBusChanReq *req, uint8_t response[AS
                 *status = STATUS_INVALID_PARAMETER;
             } else if (!ldl_le_p(data + *offset + 24) && !ldl_le_p(data + *offset + 32) &&
                        ldl_le_p(data + *offset + 36) <= 1 &&
-                       !(ldl_le_p(data + *offset + 40) & ~8u) &&
+                       !(ldl_le_p(data + *offset + 40) & ~DXG_CONTEXT_SUPPORTED_FLAGS) &&
                        (ldl_le_p(data + *offset + 48) == 0 ||
                         (ldl_le_p(data + *offset + 48) == sizeof(AsbGpuQueueBinding) &&
                          length >= 52 + sizeof(AsbGpuQueueBinding)))) {
@@ -5306,7 +5310,7 @@ static unsigned gpu_response(AsbGpuPv *s, VMBusChanReq *req, uint8_t response[AS
         uint32_t count = ldl_le_p(data + *offset + 28);
         AsbGpuContext *context = g_hash_table_lookup(s->host->contexts, GUINT_TO_POINTER(handle));
         if (!context || context->native_failed || context->process != process || !count ||
-            count > 32 || (context->flags != 0 && context->flags != 8) || data[*offset + 32] > 1) {
+            count > 32 || (context->flags & ~DXG_CONTEXT_SUPPORTED_FLAGS) || data[*offset + 32] > 1) {
             goto status_only;
         }
         if (data[*offset + 32] && count != 1) {
