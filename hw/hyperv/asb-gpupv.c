@@ -3927,11 +3927,12 @@ static unsigned gpu_surface_create(AsbGpuPv *s, VMBusChanReq *req, const uint8_t
     AsbGpuDevice *owner = g_hash_table_lookup(host->devices, GUINT_TO_POINTER(device));
     uint32_t runtime_size = ldl_le_p(data + 32), resource_size = ldl_le_p(data + 36);
     uint32_t count = ldl_le_p(data + 40), flags = ldl_le_p(data + 44);
+    const uint32_t allow_not_zeroed = 1u << 18;
     /* This path deliberately admits only the standard single-allocation
      * primary description we generate, never opaque vendor data or sysmem. */
     if (!owner || owner->adapter != gpu_adapter_index(s) || owner->process != process || ldl_le_p(data + 28) || runtime_size > 4096 ||
         (resource_size && resource_size != sizeof(AsbStandardSurface)) || count != 1 ||
-        (flags & ~0x4767u) || ((flags & 2) && !(flags & 1)) ||
+        (flags & ~(0x4767u | allow_not_zeroed)) || ((flags & 2) && !(flags & 1)) ||
         length !=
             ROUND_UP(64 + 12 + runtime_size + resource_size + sizeof(AsbStandardSurface), 8) ||
         (ldl_le_p(data + 64) & ~5u) || ldl_le_p(data + 68) != sizeof(AsbStandardSurface) ||
