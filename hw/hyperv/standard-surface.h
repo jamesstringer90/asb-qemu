@@ -25,12 +25,14 @@
 #define ASB_SURFACE_POOL_FEATURE_FP16 256u
 #define ASB_SURFACE_POOL_FEATURE_RGB10A2 512u
 #define ASB_SURFACE_POOL_FEATURE_EXTERNAL_HEAP 1024u
+#define ASB_SURFACE_POOL_FEATURE_ALPHA8_SHARED 2048u
 static inline uint32_t asb_surface_format_bytes(uint32_t format)
 {
     switch (format) {
     case 10:
         return 8;
     case 61:
+    case 65:
         return 1;
     case 49:
         return 2;

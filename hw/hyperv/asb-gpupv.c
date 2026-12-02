@@ -3478,7 +3478,7 @@ static bool gpu_surface_valid(const AsbGpuHost *host, const AsbStandardSurface *
            height && height <= 16384 &&
            (staging ? format == 88
                     : format == 87 || format == 28 || format == 88 || format == 10 || format == 24 ||
-                          (kind == 1 && (format == 49 || format == 61))) &&
+                          (kind == 1 && (format == 49 || format == 61 || format == 65))) &&
            le32_to_cpu(v->row_pitch) == pitch && le64_to_cpu(v->bytes) == bytes &&
            bytes <= ASB_STANDARD_SURFACE_MAX_BYTES && !v->resource_key &&
            !(le32_to_cpu(v->flags) & ~ASB_SURFACE_SIMULTANEOUS_ACCESS) &&
@@ -5506,7 +5506,8 @@ static unsigned gpu_response(AsbGpuPv *s, VMBusChanReq *req, uint8_t response[AS
                                       : format == 113 ? 10
                                       : format == 31 ? 24
                                       : type == 1 && format == 91 ? 49
-                                      : type == 1 && format == 92 ? 61 : 0;
+                                      : type == 1 && format == 92 ? 61
+                                      : type == 1 && format == 28 ? 65 : 0;
         uint64_t pitch = ROUND_UP((uint64_t)width * asb_surface_format_bytes(dxgi), 256);
         uint64_t bytes = ROUND_UP(pitch * height, type == 2 || staging ? 4096 : 65536);
         if ((type != 1 && type != 2 && !staging) || !dxgi) {
@@ -6556,7 +6557,7 @@ static void gpu_realize(VMBusDevice *dev, Error **errp)
                     ASB_SURFACE_POOL_FEATURE_BGRX_PRIMARY | ASB_SURFACE_POOL_FEATURE_RG_SHARED |
                     ASB_SURFACE_POOL_FEATURE_DYNAMIC_MEMORY_BUDGET |
                     ASB_SURFACE_POOL_FEATURE_BUDGET_CHANGE | ASB_SURFACE_POOL_FEATURE_FP16 |
-                    ASB_SURFACE_POOL_FEATURE_RGB10A2 |
+                    ASB_SURFACE_POOL_FEATURE_RGB10A2 | ASB_SURFACE_POOL_FEATURE_ALPHA8_SHARED |
 #ifdef ASB_EXTERNAL_HEAPS
                     (gpu_external_capable(s->host) ? ASB_SURFACE_POOL_FEATURE_EXTERNAL_HEAP : 0) |
 #endif
