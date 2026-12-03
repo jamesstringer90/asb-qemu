@@ -2009,6 +2009,9 @@ static void gpu_control_cancel_channel(AsbGpuHost *host, VMBusChannel *chan)
 
 static void gpu_control_disconnect(AsbGpuControl *c)
 {
+    if (c->epoch && c->host->budget) {
+        qatomic_and(&c->host->budget->page->ready_adapters, ~(1u << c->adapter));
+    }
     if (c->epoch && c->host->surface_ram) {
         AsbSurfacePoolHeader *header = (void *)c->host->surface_ram;
         qatomic_and(&header->ready_adapters, cpu_to_le32(~(1u << c->adapter)));
@@ -2270,6 +2273,9 @@ static void gpu_control_read(void *opaque)
             if (c->host->surface_ram && c->epoch == c->host->surface_epoch &&
                 (c->rpc_features & ASB_GPU_RPC_FEATURE)) {
                 AsbSurfacePoolHeader *header = (void *)c->host->surface_ram;
+                if (c->host->budget) {
+                    qatomic_or(&c->host->budget->page->ready_adapters, 1u << c->adapter);
+                }
                 qatomic_or(&header->ready_adapters, cpu_to_le32(1u << c->adapter));
             }
 #ifdef ASB_EXTERNAL_HEAPS

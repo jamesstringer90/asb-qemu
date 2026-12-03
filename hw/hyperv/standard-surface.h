@@ -83,6 +83,7 @@ typedef struct AsbSurfacePoolHeader {
 #define ASB_GPU_BUDGET_PAGE_SIZE UINT64_C(65536)
 typedef struct AsbGpuBudgetPage {
     uint64_t magic, epoch, capacity, committed;
+    uint32_t ready_adapters, reserved;
 } AsbGpuBudgetPage;
 #if defined(__ATOMIC_ACQ_REL)
 static inline int asb_gpu_budget_acquire(AsbGpuBudgetPage *page, uint64_t bytes)
