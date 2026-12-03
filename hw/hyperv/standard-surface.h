@@ -3,6 +3,10 @@
  * not allocate storage. resource_key is filled only by actual allocation. */
 #pragma once
 #include <stdint.h>
+#define ASB_GPUPV_MMIO_MB 32768u
+#define ASB_GPUPV_MMIO_BASE UINT64_C(0x3000000000)
+#define ASB_GPUPV_MMIO_SIZE ((uint64_t)ASB_GPUPV_MMIO_MB << 20)
+#define ASB_GPUPV_MMIO_RESERVE_BYTES UINT64_C(589627392)
 #define ASB_STANDARD_SURFACE_MAGIC UINT64_C(0x31525553425341)
 #define ASB_STANDARD_SURFACE_VERSION 1u
 #define ASB_STANDARD_SURFACE_MAX_BYTES (UINT64_C(256) * 1024 * 1024)

@@ -37,6 +37,7 @@
 #include "hw/core/sysbus.h"
 #include "hw/arm/boot.h"
 #include "hw/arm/virt.h"
+#include "hw/hyperv/asb-gpupv.h"
 #include "hw/arm/machines-qom.h"
 #include "hw/block/flash.h"
 #include "hw/display/ramfb.h"
@@ -2594,6 +2595,12 @@ static void virt_set_memmap(VirtMachineState *vms, int pa_bits)
     }
     if (base < device_memory_base) {
         error_report("maxmem/slots too huge");
+        exit(EXIT_FAILURE);
+    }
+    if (vms->asb_gpupv_channels &&
+        (memtop > ASB_GPUPV_MMIO_BASE ||
+         ASB_GPUPV_MMIO_BASE + ASB_GPUPV_MMIO_SIZE > BIT_ULL(pa_bits))) {
+        error_report("GPU-PV MMIO aperture cannot fit in the guest physical address space");
         exit(EXIT_FAILURE);
     }
     if (base < vms->memmap[VIRT_MEM].base + LEGACY_RAMLIMIT_BYTES) {
