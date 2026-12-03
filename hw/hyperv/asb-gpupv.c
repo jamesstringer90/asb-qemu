@@ -18,6 +18,7 @@
 #include "trace.h"
 #include "standard-surface.h"
 #include "gpu-control.h"
+#include <sys/mman.h>
 #ifdef CONFIG_DARWIN
 #define ASB_EXTERNAL_HEAPS
 #include <mach/mach.h>
@@ -166,6 +167,17 @@ typedef struct AsbGpuPagingQueue {
     int32_t priority;
 } AsbGpuPagingQueue;
 
+typedef struct AsbGpuBudget {
+    AsbGpuBudgetPage *page;
+    unsigned refs;
+} AsbGpuBudget;
+
+typedef struct AsbGpuBudgetCharge {
+    AsbGpuBudget *budget;
+    uint64_t bytes;
+    unsigned refs;
+} AsbGpuBudgetCharge;
+
 typedef struct AsbGpuSurfaceBacking {
     unsigned access_adapter;
     unsigned owner_adapter;
@@ -176,6 +188,7 @@ typedef struct AsbGpuSurfaceBacking {
     uint32_t slot, flags, shared_handle;
     uint64_t offset;
     AsbStandardSurface surface;
+    AsbGpuBudgetCharge *charge;
     GBytes *runtime_data;
     GBytes *resource_data;
     uint64_t access_epoch, access_queue, access_value;
@@ -264,6 +277,7 @@ typedef struct AsbGpuHost {
     AsbGpuSurfaceBacking *retired_surfaces[ASB_SURFACE_POOL_SLOTS];
     bool *surface_blocks;
     uint64_t surface_bytes;
+    AsbGpuBudget *budget;
 #ifdef ASB_EXTERNAL_HEAPS
     Object *external_owner;
 #endif
@@ -290,6 +304,7 @@ struct AsbGpuPv {
     MemoryRegion surface_memory;
     char *surface_path;
     uint64_t surface_bytes;
+    bool dedicated_limit;
 };
 
 struct AsbGpuPvClass {
@@ -2239,11 +2254,17 @@ static void gpu_control_read(void *opaque)
 #endif
         if (qatomic_read(&gpu_clock_source))
             allowed_features |= ASB_GPU_CONTROL_FEATURE_CLOCK;
+        if (c->host->budget)
+            allowed_features |= ASB_GPU_CONTROL_FEATURE_DEDICATED_LIMIT;
+        const uint64_t features = le64_to_cpu(m.value);
         if (le32_to_cpu(m.type) == ASB_GPU_CONTROL_HELLO && !c->epoch && m.epoch && !m.client &&
             !m.sequence && !m.status &&
+            (!c->host->budget ||
+             ((features & ASB_GPU_CONTROL_FEATURE_DEDICATED_LIMIT) &&
+              le64_to_cpu(m.epoch) == c->host->surface_epoch)) &&
             ((!m.object && !m.value) || (le64_to_cpu(m.object) == ASB_GPU_RPC_MAGIC &&
-                                         (le64_to_cpu(m.value) & ASB_GPU_RPC_FEATURE) &&
-                                         !(le64_to_cpu(m.value) & ~allowed_features)))) {
+                                         (features & ASB_GPU_RPC_FEATURE) &&
+                                         !(features & ~allowed_features)))) {
             c->epoch = le64_to_cpu(m.epoch);
             c->rpc_features = le64_to_cpu(m.value);
             if (c->host->surface_ram && c->epoch == c->host->surface_epoch &&
@@ -3264,6 +3285,38 @@ static AsbSurfacePoolEntry *gpu_surface_entry(AsbGpuHost *host, unsigned slot)
                     slot * sizeof(AsbSurfacePoolEntry));
 }
 
+static void gpu_budget_unref(AsbGpuBudget *budget)
+{
+    if (budget && qatomic_fetch_dec(&budget->refs) == 1) {
+        munmap(budget->page, ASB_GPU_BUDGET_PAGE_SIZE);
+        g_free(budget);
+    }
+}
+
+static AsbGpuBudgetCharge *gpu_budget_charge(AsbGpuBudget *budget, uint64_t bytes)
+{
+    AsbGpuBudgetCharge *charge = g_try_new(AsbGpuBudgetCharge, 1);
+    if (!charge) {
+        return NULL;
+    }
+    if (!asb_gpu_budget_acquire(budget->page, bytes)) {
+        g_free(charge);
+        return NULL;
+    }
+    qatomic_inc(&budget->refs);
+    *charge = (AsbGpuBudgetCharge){ .budget = budget, .bytes = bytes, .refs = 1 };
+    return charge;
+}
+
+static void gpu_budget_charge_unref(AsbGpuBudgetCharge *charge)
+{
+    if (charge && qatomic_fetch_dec(&charge->refs) == 1) {
+        asb_gpu_budget_release(charge->budget->page, charge->bytes);
+        gpu_budget_unref(charge->budget);
+        g_free(charge);
+    }
+}
+
 #ifdef ASB_EXTERNAL_HEAPS
 #define TYPE_ASB_GPU_EXTERNAL_RANGE "asb-gpu-external-range"
 typedef struct AsbGpuExternalRange {
@@ -3271,12 +3324,14 @@ typedef struct AsbGpuExternalRange {
     MemoryRegion memory;
     mach_vm_address_t address;
     uint64_t gpa, bytes;
+    AsbGpuBudgetCharge *charge;
 } AsbGpuExternalRange;
 
 typedef struct AsbGpuExternalJob {
     AsbGpuHost *host;
     Object *owner;
     AsbGpuExternalRange *range;
+    AsbGpuBudgetCharge *charge;
     mach_port_t right;
     uint64_t epoch, client, sequence, bytes, device;
     uint64_t first_gpa;
@@ -3305,6 +3360,7 @@ static void gpu_external_range_finalize(Object *obj)
     if (range->address) {
         mach_vm_deallocate(mach_task_self(), range->address, range->bytes);
     }
+    gpu_budget_charge_unref(range->charge);
     g_mutex_lock(&gpu_external_ranges_lock);
     gpu_external_ranges = g_list_remove(gpu_external_ranges, range);
     g_mutex_unlock(&gpu_external_ranges_lock);
@@ -3402,6 +3458,7 @@ static void gpu_surface_backing_destroy(AsbGpuSurfaceBacking *backing)
                                 gpu_external_range_detach, backing->external);
     }
 #endif
+    gpu_budget_charge_unref(backing->charge);
     g_clear_pointer(&backing->runtime_data, g_bytes_unref);
     g_clear_pointer(&backing->resource_data, g_bytes_unref);
     g_free(backing);
@@ -3577,6 +3634,14 @@ static AsbGpuAllocation *gpu_surface_reserve_storage(AsbGpuHost *host,
         g_free(a);
         g_free(backing);
         return NULL;
+    }
+    if (host->budget) {
+        backing->charge = gpu_budget_charge(host->budget, (uint64_t)blocks * 65536);
+        if (!backing->charge) {
+            g_free(a);
+            g_free(backing);
+            return NULL;
+        }
     }
     backing->host = host;
     backing->owner_process = process;
@@ -3766,6 +3831,7 @@ static void gpu_external_job_release(void *opaque)
     if (job->range) {
         gpu_external_range_detach(job->range);
     }
+    gpu_budget_charge_unref(job->charge);
     object_unref(job->owner);
     if (take_bql) {
         bql_unlock();
@@ -3812,6 +3878,7 @@ static void gpu_external_job_map(void *opaque)
         AsbGpuExternalRange *range =
             (AsbGpuExternalRange *)object_new(TYPE_ASB_GPU_EXTERNAL_RANGE);
         range->bytes = job->bytes;
+        range->charge = g_steal_pointer(&job->charge);
         job->status = UINT32_C(0x8007000e);
         if (gpu_external_range_reserve(range, job->first_gpa)) {
             const vm_prot_t prot = VM_PROT_READ | VM_PROT_WRITE;
@@ -3868,7 +3935,8 @@ static bool gpu_external_heap_result(AsbGpuControl *c, const AsbGpuControlMessag
         }
         return !p;
     }
-    if (!gpu_external_reservation(c, p) || m->status) {
+    AsbGpuAllocation *allocation = gpu_external_reservation(c, p);
+    if (!allocation || m->status) {
         if (MACH_PORT_VALID(right)) {
             mach_port_deallocate(mach_task_self(), right);
         }
@@ -3890,6 +3958,10 @@ static bool gpu_external_heap_result(AsbGpuControl *c, const AsbGpuControlMessag
     job->host = c->host;
     job->adapter = c->adapter;
     job->owner = object_ref(c->host->external_owner);
+    job->charge = allocation->backing->charge;
+    if (job->charge) {
+        qatomic_inc(&job->charge->refs);
+    }
     job->right = right;
     job->epoch = epoch;
     job->client = client;
@@ -6533,6 +6605,32 @@ static bool gpu_umd_version(AsbGpuPv *s, Error **errp)
     return true;
 }
 
+static bool gpu_budget_realize(AsbGpuPv *s, Error **errp)
+{
+    AsbGpuHost *host = s->host;
+    int fd = memory_region_get_fd(&s->surface_memory);
+    if (fd < 0 || ftruncate(fd, s->surface_bytes + ASB_GPU_BUDGET_PAGE_SIZE) < 0) {
+        error_setg_errno(errp, fd < 0 ? EBADF : errno,
+                        "Cannot size GPU memory budget backing");
+        return false;
+    }
+    AsbGpuBudgetPage *page = mmap(NULL, ASB_GPU_BUDGET_PAGE_SIZE,
+                                  PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+                                  s->surface_bytes);
+    if (page == MAP_FAILED) {
+        error_setg_errno(errp, errno, "Cannot map GPU memory budget backing");
+        return false;
+    }
+    *page = (AsbGpuBudgetPage){
+        .magic = ASB_GPU_BUDGET_MAGIC,
+        .epoch = host->surface_epoch,
+        .capacity = s->surface_bytes - ASB_SURFACE_POOL_DATA,
+    };
+    host->budget = g_new(AsbGpuBudget, 1);
+    *host->budget = (AsbGpuBudget){ .page = page, .refs = 1 };
+    return true;
+}
+
 static void gpu_realize(VMBusDevice *dev, Error **errp)
 {
     AsbGpuPv *s = ASB_GPUPV(dev);
@@ -6575,14 +6673,21 @@ static void gpu_realize(VMBusDevice *dev, Error **errp)
         s->host->surface_bytes = 0;
         return;
     }
-    memory_region_add_subregion(get_system_memory(), ASB_GPUPV_MMIO_BASE + ASB_FENCE_RAM_SIZE,
-                                &s->surface_memory);
-    s->host->surface_memory = &s->surface_memory;
-    s->host->surface_ram = memory_region_get_ram_ptr(&s->surface_memory);
     s->host->surface_epoch = ((uint64_t)g_random_int() << 32) | g_random_int();
     if (!s->host->surface_epoch) {
         s->host->surface_epoch = 1;
     }
+    if (s->dedicated_limit && !gpu_budget_realize(s, errp)) {
+        object_unparent(OBJECT(&s->surface_memory));
+        aio_wait_bh_oneshot(s->host->ctx, gpu_control_unrealize, s->host);
+        g_clear_pointer(&s->host->surface_blocks, g_free);
+        s->host->surface_bytes = 0;
+        return;
+    }
+    memory_region_add_subregion(get_system_memory(), ASB_GPUPV_MMIO_BASE + ASB_FENCE_RAM_SIZE,
+                                &s->surface_memory);
+    s->host->surface_memory = &s->surface_memory;
+    s->host->surface_ram = memory_region_get_ram_ptr(&s->surface_memory);
     memset(s->host->surface_ram, 0, ASB_SURFACE_POOL_DATA);
     AsbSurfacePoolHeader *header = (void *)s->host->surface_ram;
     header->epoch = cpu_to_le64(s->host->surface_epoch);
@@ -6600,6 +6705,7 @@ static void gpu_realize(VMBusDevice *dev, Error **errp)
                     ASB_SURFACE_POOL_FEATURE_BUDGET_CHANGE | ASB_SURFACE_POOL_FEATURE_FP16 |
                     ASB_SURFACE_POOL_FEATURE_RGB10A2 | ASB_SURFACE_POOL_FEATURE_ALPHA8_SHARED |
                     ASB_SURFACE_POOL_FEATURE_BACKING_ACCOUNTING |
+                    (s->host->budget ? ASB_SURFACE_POOL_FEATURE_DEDICATED_LIMIT : 0) |
 #ifdef ASB_EXTERNAL_HEAPS
                     (gpu_external_capable(s->host) ? ASB_SURFACE_POOL_FEATURE_EXTERNAL_HEAP : 0) |
 #endif
@@ -6651,15 +6757,14 @@ static void gpu_finalize(Object *obj)
         g_hash_table_unref(s->host->nt_surface_shares);
         g_hash_table_unref(s->host->surface_reservations);
         g_hash_table_unref(s->host->allocations);
-        g_hash_table_unref(s->host->shared_surfaces);
         for (unsigned i = 0; i < ASB_SURFACE_POOL_SLOTS; i++) {
             AsbGpuSurfaceBacking *backing = s->host->retired_surfaces[i];
             if (backing) {
-                g_clear_pointer(&backing->runtime_data, g_bytes_unref);
-                g_clear_pointer(&backing->resource_data, g_bytes_unref);
-                g_free(backing);
+                gpu_surface_backing_destroy(backing);
             }
         }
+        g_hash_table_unref(s->host->shared_surfaces);
+        gpu_budget_unref(s->host->budget);
         g_free(s->host->surface_blocks);
         g_free(s->host);
     }
@@ -6722,6 +6827,7 @@ static const Property gpu_properties[] = {
     DEFINE_PROP_STRING("x-umd-file", AsbGpuPv, umd_path),
     DEFINE_PROP_STRING("x-secondary-umd-file", AsbGpuPv, secondary_umd_path),
     DEFINE_PROP_SIZE("x-surface-pool-size", AsbGpuPv, surface_bytes, ASB_SURFACE_POOL_BYTES),
+    DEFINE_PROP_BOOL("x-dedicated-limit", AsbGpuPv, dedicated_limit, false),
 };
 
 static void gpu_base_class_init(ObjectClass *klass, const void *data)
