@@ -26,6 +26,7 @@
 #define ASB_SURFACE_POOL_FEATURE_RGB10A2 512u
 #define ASB_SURFACE_POOL_FEATURE_EXTERNAL_HEAP 1024u
 #define ASB_SURFACE_POOL_FEATURE_ALPHA8_SHARED 2048u
+#define ASB_SURFACE_POOL_FEATURE_BACKING_ACCOUNTING 4096u
 static inline uint32_t asb_surface_format_bytes(uint32_t format)
 {
     switch (format) {
