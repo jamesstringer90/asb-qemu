@@ -6605,20 +6605,55 @@ static bool gpu_umd_version(AsbGpuPv *s, Error **errp)
     return true;
 }
 
-static bool gpu_budget_realize(AsbGpuPv *s, Error **errp)
+static bool gpu_surface_open_backing(AsbGpuPv *s, Error **errp)
 {
     AsbGpuHost *host = s->host;
-    int fd = memory_region_get_fd(&s->surface_memory);
-    if (fd < 0 || ftruncate(fd, s->surface_bytes + ASB_GPU_BUDGET_PAGE_SIZE) < 0) {
-        error_setg_errno(errp, fd < 0 ? EBADF : errno,
-                        "Cannot size GPU memory budget backing");
+    uint64_t size = s->surface_bytes + (s->dedicated_limit ? ASB_GPU_BUDGET_PAGE_SIZE : 0);
+    int prepared = qemu_create(s->surface_path, O_RDWR | O_NOFOLLOW | O_NONBLOCK,
+                               0644, errp);
+    if (prepared < 0) {
         return false;
+    }
+    struct stat before, mapped;
+    if (fstat(prepared, &before) < 0) {
+        error_setg_errno(errp, errno, "Cannot inspect GPU surface backing");
+        qemu_close(prepared);
+        return false;
+    }
+    if (!S_ISREG(before.st_mode)) {
+        error_setg(errp, "GPU surface backing must be a regular file");
+        qemu_close(prepared);
+        return false;
+    }
+    if (before.st_size != size && ftruncate(prepared, size) < 0) {
+        error_setg_errno(errp, errno, "Cannot size GPU surface backing");
+        qemu_close(prepared);
+        return false;
+    }
+    if (!memory_region_init_ram_from_file(&s->surface_memory, OBJECT(s),
+                                          "asb-gpupv-primary-surfaces", s->surface_bytes, 65536,
+                                          RAM_SHARED | RAM_NAMED_FILE, s->surface_path, 0, errp)) {
+        qemu_close(prepared);
+        return false;
+    }
+    int fd = memory_region_get_fd(&s->surface_memory);
+    bool matched = fd >= 0 && fstat(fd, &mapped) == 0 && mapped.st_size == size &&
+                   before.st_dev == mapped.st_dev && before.st_ino == mapped.st_ino;
+    qemu_close(prepared);
+    if (!matched) {
+        error_setg(errp, "GPU surface backing changed while mapping it");
+        object_unparent(OBJECT(&s->surface_memory));
+        return false;
+    }
+    if (!s->dedicated_limit) {
+        return true;
     }
     AsbGpuBudgetPage *page = mmap(NULL, ASB_GPU_BUDGET_PAGE_SIZE,
                                   PROT_READ | PROT_WRITE, MAP_SHARED, fd,
                                   s->surface_bytes);
     if (page == MAP_FAILED) {
         error_setg_errno(errp, errno, "Cannot map GPU memory budget backing");
+        object_unparent(OBJECT(&s->surface_memory));
         return false;
     }
     *page = (AsbGpuBudgetPage){
@@ -6665,20 +6700,11 @@ static void gpu_realize(VMBusDevice *dev, Error **errp)
         s->host->surface_bytes = 0;
         return;
     }
-    if (!memory_region_init_ram_from_file(&s->surface_memory, OBJECT(s),
-                                          "asb-gpupv-primary-surfaces", s->surface_bytes, 65536,
-                                          RAM_SHARED | RAM_NAMED_FILE, s->surface_path, 0, errp)) {
-        aio_wait_bh_oneshot(s->host->ctx, gpu_control_unrealize, s->host);
-        g_clear_pointer(&s->host->surface_blocks, g_free);
-        s->host->surface_bytes = 0;
-        return;
-    }
     s->host->surface_epoch = ((uint64_t)g_random_int() << 32) | g_random_int();
     if (!s->host->surface_epoch) {
         s->host->surface_epoch = 1;
     }
-    if (s->dedicated_limit && !gpu_budget_realize(s, errp)) {
-        object_unparent(OBJECT(&s->surface_memory));
+    if (!gpu_surface_open_backing(s, errp)) {
         aio_wait_bh_oneshot(s->host->ctx, gpu_control_unrealize, s->host);
         g_clear_pointer(&s->host->surface_blocks, g_free);
         s->host->surface_bytes = 0;
