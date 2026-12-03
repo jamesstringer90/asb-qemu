@@ -2206,7 +2206,8 @@ static void gpu_control_read(void *opaque)
         socklen_t peer_size = sizeof(c->external_peer);
         if (le32_to_cpu(m.type) == ASB_GPU_CONTROL_HELLO && !c->epoch &&
             (le64_to_cpu(m.value) & ASB_GPU_CONTROL_FEATURE_EXTERNAL_HEAP) &&
-            c->adapter == 1 && !c->external_peer_seen &&
+            c->adapter == (c->host->controls[1] ? 1u : 0u) &&
+            !c->external_peer_seen &&
             asb_gpu_rendezvous_receive_port() && gpu_external_capable(c->host) &&
             getsockopt(c->connection, SOL_LOCAL, LOCAL_PEERTOKEN,
                        &c->external_peer, &peer_size) == 0 &&
@@ -3246,6 +3247,7 @@ typedef struct AsbGpuExternalJob {
     uint64_t epoch, client, sequence, bytes, device;
     uint64_t first_gpa;
     uint32_t status;
+    unsigned adapter;
 } AsbGpuExternalJob;
 
 static GMutex gpu_external_ranges_lock;
@@ -3738,7 +3740,7 @@ static void gpu_external_job_complete(void *opaque)
 {
     AsbGpuExternalJob *job = opaque;
     AsbGpuHost *host = job->host;
-    AsbGpuControl *c = host->controls[1];
+    AsbGpuControl *c = host->controls[job->adapter];
     if (!qatomic_read(&host->stopping) && c && c->epoch == job->epoch &&
         (c->rpc_features & ASB_GPU_CONTROL_FEATURE_EXTERNAL_HEAP)) {
         AsbGpuRpcCompletion *p = gpu_external_find_pending(c, job->epoch, job->client,
@@ -3849,6 +3851,7 @@ static bool gpu_external_heap_result(AsbGpuControl *c, const AsbGpuControlMessag
     }
     p->external_mapping = true;
     job->host = c->host;
+    job->adapter = c->adapter;
     job->owner = object_ref(c->host->external_owner);
     job->right = right;
     job->epoch = epoch;
