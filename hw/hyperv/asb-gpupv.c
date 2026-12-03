@@ -1977,6 +1977,10 @@ static void gpu_control_cancel_channel(AsbGpuHost *host, VMBusChannel *chan)
 
 static void gpu_control_disconnect(AsbGpuControl *c)
 {
+    if (c->epoch && c->host->surface_ram) {
+        AsbSurfacePoolHeader *header = (void *)c->host->surface_ram;
+        qatomic_and(&header->ready_adapters, cpu_to_le32(~(1u << c->adapter)));
+    }
     if (c->connection >= 0) {
         aio_set_fd_handler(c->host->ctx, c->connection, NULL, NULL, NULL, NULL, NULL);
         close(c->connection);
@@ -2224,6 +2228,11 @@ static void gpu_control_read(void *opaque)
                                          !(le64_to_cpu(m.value) & ~allowed_features)))) {
             c->epoch = le64_to_cpu(m.epoch);
             c->rpc_features = le64_to_cpu(m.value);
+            if (c->host->surface_ram && c->epoch == c->host->surface_epoch &&
+                (c->rpc_features & ASB_GPU_RPC_FEATURE)) {
+                AsbSurfacePoolHeader *header = (void *)c->host->surface_ram;
+                qatomic_or(&header->ready_adapters, cpu_to_le32(1u << c->adapter));
+            }
 #ifdef ASB_EXTERNAL_HEAPS
             c->external_peer_seen |=
                 (c->rpc_features & ASB_GPU_CONTROL_FEATURE_EXTERNAL_HEAP) != 0;

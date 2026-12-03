@@ -74,7 +74,8 @@ typedef struct AsbSurfacePoolHeader {
     uint64_t process_magic;
     uint32_t process_offset, process_slots;
     uint32_t features;
-    uint8_t reserved[12];
+    uint32_t ready_adapters;
+    uint8_t reserved[8];
 } AsbSurfacePoolHeader;
 typedef struct AsbSurfacePoolEntry {
     AsbStandardSurface surface;
