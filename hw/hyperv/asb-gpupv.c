@@ -86,7 +86,7 @@
 #define ASB_GUEST_DRIVER_DIR                                                                       \
     "C:\\Windows\\System32\\HostDriverStore\\FileRepository\\asbmetal.inf_arm64_development"
 #define ASB_UMD_FILE "asb_umd12.dll"
-#define ASB_ADAPTER_NAME "AppSandbox Metal GPU"
+#define ASB_ADAPTER_NAME "App Sandbox Metal GPU"
 #define ASB_TEST_DRIVER_DIR "C:\\Windows\\System32\\DriverStore\\FileRepository\\asbmetal-test.inf_arm64_development"
 #define ASB_TEST_GUEST_DRIVER_DIR "C:\\Windows\\System32\\HostDriverStore\\FileRepository\\asbmetal-test.inf_arm64_development"
 #define ASB_TEST_UMD_FILE "asb_umd12_candidate.dll"
