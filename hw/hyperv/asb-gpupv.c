@@ -899,7 +899,7 @@ typedef struct AsbGpuRpcCompletion {
     AsbGpuSurfaceBacking *rpc_backing;
     AsbGpuSurfaceBacking *surfaces[2];
     uint8_t surface_reply[16];
-    uint32_t rpc_pid;
+    uint32_t rpc_pid, rpc_process;
 #ifdef ASB_EXTERNAL_HEAPS
     bool external_heap, external_mapping;
     uint64_t external_device;
@@ -1822,6 +1822,10 @@ static void gpu_control_flush_one(AsbGpuControl *c)
                         m.value = p->admission_surface.bytes;
                     }
 #endif
+                    if (le32_to_cpu(m.type) == ASB_GPU_CONTROL_RPC_CALL &&
+                        (c->rpc_features & ASB_GPU_CONTROL_FEATURE_EXACT_RPC_PROCESS)) {
+                        m.reserved = cpu_to_le32(p->rpc_process);
+                    }
                     if (p->native_wait && !p->future_wait) {
                         m.object = cpu_to_le64(p->dependencies[i].queue);
                         m.value = cpu_to_le64(p->dependencies[i].value);
@@ -2241,6 +2245,7 @@ static void gpu_control_read(void *opaque)
         }
         uint64_t allowed_features = UINT32_MAX | ASB_GPU_CONTROL_FEATURE_BUDGET_CHANGE |
             ASB_GPU_CONTROL_FEATURE_BACKING_ACCOUNTING |
+            ASB_GPU_CONTROL_FEATURE_EXACT_RPC_PROCESS |
             ASB_SPLIT_FEATURE_QUEUE_FAILURE;
 #ifdef ASB_EXTERNAL_HEAPS
         socklen_t peer_size = sizeof(c->external_peer);
@@ -2780,6 +2785,7 @@ static int gpu_control_escape(AsbGpuPv *s, VMBusChanReq *req)
                 p->rpc_backing = a->backing;
                 p->rpc_backing->refs++;
                 p->rpc_pid = owner->process_id;
+                p->rpc_process = owner->handle;
                 p->ready = false;
             }
         } else if (!m.object && !m.value && current && !admission && type == ASB_GPU_CONTROL_KICK &&
@@ -6737,6 +6743,7 @@ static void gpu_realize(VMBusDevice *dev, Error **errp)
                     ASB_SURFACE_POOL_FEATURE_BUDGET_CHANGE | ASB_SURFACE_POOL_FEATURE_FP16 |
                     ASB_SURFACE_POOL_FEATURE_RGB10A2 | ASB_SURFACE_POOL_FEATURE_ALPHA8_SHARED |
                     ASB_SURFACE_POOL_FEATURE_BACKING_ACCOUNTING |
+                    ASB_SURFACE_POOL_FEATURE_EXACT_RPC_PROCESS |
                     (s->host->budget ? ASB_SURFACE_POOL_FEATURE_DEDICATED_LIMIT : 0) |
 #ifdef ASB_EXTERNAL_HEAPS
                     (gpu_external_capable(s->host) ? ASB_SURFACE_POOL_FEATURE_EXTERNAL_HEAP : 0) |
