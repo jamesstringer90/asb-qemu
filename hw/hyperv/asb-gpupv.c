@@ -952,6 +952,7 @@ typedef struct AsbGpuControl {
     AsbGpuRpcCompletion *pending, *pending_tail;
     GHashTable *queues;
     GHashTable *rpc_clients;
+    bool rpc_retire_pending;
     AsbGpuDeferredSignal *signals, *signal_tail;
     uint64_t wait_ticket, release_serial, release_ack, memory_serial, blit_serial, clock_serial;
     AsbGpuFutureWait *future_waits;
@@ -1715,6 +1716,50 @@ static bool gpu_surface_pending_before(AsbGpuControl *c, AsbGpuRpcCompletion *pe
     return false;
 }
 
+static void gpu_rpc_retire_stale_clients(AsbGpuControl *c)
+{
+    if (!c) {
+        return;
+    }
+    c->rpc_retire_pending = false;
+    GHashTableIter iter;
+    gpointer value;
+    g_hash_table_iter_init(&iter, c->rpc_clients);
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+        AsbGpuRpcClient *old = value;
+        AsbGpuDevice *device = g_hash_table_lookup(c->host->devices, GUINT_TO_POINTER(old->device));
+        if (device && device->process == old->process) {
+            continue;
+        }
+        if (c->rpc_features & ASB_GPU_CONTROL_FEATURE_CLIENT_EXIT) {
+            for (AsbGpuRpcCompletion *p = c->pending; p; p = p->next) {
+                bool client_request = p->rpc_call;
+#ifdef ASB_EXTERNAL_HEAPS
+                client_request |= p->external_heap;
+#endif
+                if (client_request && !p->dispatched && !p->ready &&
+                    le64_to_cpu(p->message.client) == old->client) {
+                    p->message.status = cpu_to_le32(ASB_GPU_CONTROL_DEVICE_REMOVED);
+                    p->ready = true;
+                }
+            }
+            AsbGpuControlMessage message = {
+                .magic = cpu_to_le64(ASB_GPU_CONTROL_MAGIC),
+                .version = cpu_to_le32(ASB_GPU_CONTROL_VERSION),
+                .type = cpu_to_le32(ASB_GPU_CONTROL_CLIENT_EXIT),
+                .epoch = cpu_to_le64(c->epoch),
+                .client = cpu_to_le64(old->client),
+                .sequence = cpu_to_le64(old->process),
+            };
+            if (!gpu_control_send(c, &message)) {
+                c->rpc_retire_pending = true;
+                continue;
+            }
+        }
+        g_hash_table_iter_remove(&iter);
+    }
+}
+
 static void gpu_control_flush_one(AsbGpuControl *c)
 {
     if (!c) {
@@ -1722,6 +1767,9 @@ static void gpu_control_flush_one(AsbGpuControl *c)
     }
     AsbGpuHost *host = c->host;
     gpu_future_flush(c);
+    if (c->rpc_retire_pending) {
+        gpu_rpc_retire_stale_clients(c);
+    }
     AsbGpuRpcCompletion **link = &c->pending;
     bool dispatch_blocked = false;
     while (*link) {
@@ -2045,6 +2093,7 @@ static void gpu_control_disconnect(AsbGpuControl *c)
         c->host->budget_change_pending = false;
     }
     g_hash_table_remove_all(c->rpc_clients);
+    c->rpc_retire_pending = false;
     /* No accepted old-epoch request can consume these tickets after worker
      * loss. Refund only unpublished admissions; live allocation lifetimes
      * continue to follow their ordinary KMT/NT-object references. */
@@ -2246,6 +2295,7 @@ static void gpu_control_read(void *opaque)
         uint64_t allowed_features = UINT32_MAX | ASB_GPU_CONTROL_FEATURE_BUDGET_CHANGE |
             ASB_GPU_CONTROL_FEATURE_BACKING_ACCOUNTING |
             ASB_GPU_CONTROL_FEATURE_EXACT_RPC_PROCESS |
+            ASB_GPU_CONTROL_FEATURE_CLIENT_EXIT |
             ASB_SPLIT_FEATURE_QUEUE_FAILURE;
 #ifdef ASB_EXTERNAL_HEAPS
         socklen_t peer_size = sizeof(c->external_peer);
@@ -2624,19 +2674,11 @@ static void gpu_control_unrealize(void *opaque)
 static bool gpu_rpc_bind_client(AsbGpuControl *c, uint64_t client, uint32_t process,
                                 uint32_t device)
 {
-    GHashTableIter it;
-    gpointer value;
-    g_hash_table_iter_init(&it, c->rpc_clients);
-    while (g_hash_table_iter_next(&it, NULL, &value)) {
-        AsbGpuRpcClient *old = value;
-        AsbGpuDevice *d = g_hash_table_lookup(c->host->devices, GUINT_TO_POINTER(old->device));
-        if (!d || d->process != old->process) {
-            g_hash_table_iter_remove(&it);
-        }
-    }
+    gpu_rpc_retire_stale_clients(c);
     AsbGpuRpcClient *bound = g_hash_table_lookup(c->rpc_clients, &client);
     if (bound) {
-        return bound->process == process;
+        AsbGpuDevice *owner = g_hash_table_lookup(c->host->devices, GUINT_TO_POINTER(bound->device));
+        return owner && owner->process == bound->process && bound->process == process;
     }
     if (g_hash_table_size(c->rpc_clients) >= ASB_GPU_RPC_MAX_CLIENTS) {
         return false;
@@ -2772,7 +2814,10 @@ static int gpu_control_escape(AsbGpuPv *s, VMBusChanReq *req)
             AsbGpuAllocation *a = g_hash_table_lookup(s->host->allocations, GUINT_TO_POINTER(key));
             AsbGpuProcess *owner =
                 g_hash_table_lookup(s->host->processes, GUINT_TO_POINTER(process));
-            if (bound && bound->process == process && a && a->device == device &&
+            AsbGpuDevice *bound_owner = bound ?
+                g_hash_table_lookup(s->host->devices, GUINT_TO_POINTER(bound->device)) : NULL;
+            if (bound_owner && bound_owner->process == bound->process && bound->process == process &&
+                a && a->device == device &&
                 a->process == process && a->backing && owner && owner->process_id &&
                 owner->process_id <= UINT32_MAX && a->backing->published &&
                 le32_to_cpu(a->backing->surface.kind) == ASB_SURFACE_KIND_BUFFER &&
@@ -6270,6 +6315,7 @@ static void gpu_notify(VMBusChannel *chan)
                 g_hash_table_foreach_remove(s->host->contexts, gpu_remove_context,
                                             GUINT_TO_POINTER(handle));
                 g_hash_table_remove(s->host->devices, GUINT_TO_POINTER(handle));
+                gpu_rpc_retire_stale_clients(gpu_adapter_control(s));
                 trace_asb_gpupv_device_destroy(handle);
             } else if (command == DXG_CREATE_CONTEXT && pending_context) {
                 trace_asb_gpupv_context_create(pending_context->handle, pending_context->device,
@@ -6369,6 +6415,7 @@ static void gpu_clear_devices(AsbGpuPv *s)
                                         GUINT_TO_POINTER(d->handle));
             g_hash_table_iter_remove(&iter);
         }
+        gpu_rpc_retire_stale_clients(c);
         return;
     }
     for (unsigned i = 0; i < 2; i++) {
@@ -6388,6 +6435,9 @@ static void gpu_clear_devices(AsbGpuPv *s)
     if (s->host && g_hash_table_size(s->host->devices)) {
         trace_asb_gpupv_device_clear(g_hash_table_size(s->host->devices));
         g_hash_table_remove_all(s->host->devices);
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        gpu_rpc_retire_stale_clients(s->host->controls[i]);
     }
 }
 
@@ -6744,6 +6794,7 @@ static void gpu_realize(VMBusDevice *dev, Error **errp)
                     ASB_SURFACE_POOL_FEATURE_RGB10A2 | ASB_SURFACE_POOL_FEATURE_ALPHA8_SHARED |
                     ASB_SURFACE_POOL_FEATURE_BACKING_ACCOUNTING |
                     ASB_SURFACE_POOL_FEATURE_EXACT_RPC_PROCESS |
+                    ASB_SURFACE_POOL_FEATURE_CLIENT_EXIT |
                     (s->host->budget ? ASB_SURFACE_POOL_FEATURE_DEDICATED_LIMIT : 0) |
 #ifdef ASB_EXTERNAL_HEAPS
                     (gpu_external_capable(s->host) ? ASB_SURFACE_POOL_FEATURE_EXTERNAL_HEAP : 0) |

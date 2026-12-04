@@ -33,6 +33,7 @@
 #define ASB_SURFACE_POOL_FEATURE_BACKING_ACCOUNTING 4096u
 #define ASB_SURFACE_POOL_FEATURE_DEDICATED_LIMIT 8192u
 #define ASB_SURFACE_POOL_FEATURE_EXACT_RPC_PROCESS 16384u
+#define ASB_SURFACE_POOL_FEATURE_CLIENT_EXIT 32768u
 static inline uint32_t asb_surface_format_bytes(uint32_t format)
 {
     switch (format) {
