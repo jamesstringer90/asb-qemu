@@ -23,6 +23,8 @@
 #include <sys/mman.h>
 #ifdef CONFIG_DARWIN
 #define ASB_EXTERNAL_HEAPS
+#include <libproc.h>
+#include <sys/proc_info.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include "system/hvf.h"
@@ -1317,19 +1319,32 @@ static bool gpu_control_send_payload(AsbGpuControl *c, const AsbGpuControlMessag
 static void gpu_system_heap_release_pin(AsbGpuSurfaceBacking *backing);
 static bool gpu_surface_system_memory(const AsbGpuSurfaceBacking *backing);
 
-static bool gpu_system_memory_capable(void)
+static bool gpu_system_memory_backing_valid(void)
 {
 #ifdef CONFIG_DARWIN
     MemoryRegion *ram = current_machine ? current_machine->ram : NULL;
-    if (!ram || !memory_region_is_ram(ram) || memory_region_is_ram_device(ram) ||
+    if (!ram || !current_machine->memdev ||
+        !object_dynamic_cast(OBJECT(current_machine->memdev), "memory-backend-shm") ||
+        !memory_region_is_ram(ram) || memory_region_is_ram_device(ram) ||
         memory_region_is_rom(ram) || !ram->ram_block || !qemu_ram_is_shared(ram->ram_block) ||
-        qemu_ram_get_fd_offset(ram->ram_block) != 0 || !geteuid() || getuid() != geteuid()) {
+        qemu_ram_get_fd_offset(ram->ram_block) != 0) {
         return false;
     }
     struct stat info;
+    struct pshm_fdinfo shm;
     int fd = memory_region_get_fd(ram);
-    return fd >= 0 && !fstat(fd, &info) && S_ISREG(info.st_mode) &&
+    return fd >= 0 && !fstat(fd, &info) &&
+           proc_pidfdinfo(getpid(), fd, PROC_PIDFDPSHMINFO, &shm, sizeof(shm)) == sizeof(shm) &&
            info.st_size >= 0 && (uint64_t)info.st_size == memory_region_size(ram);
+#else
+    return false;
+#endif
+}
+
+static bool gpu_system_memory_capable(void)
+{
+#ifdef CONFIG_DARWIN
+    return geteuid() && getuid() == geteuid() && gpu_system_memory_backing_valid();
 #else
     return false;
 #endif
@@ -7057,7 +7072,7 @@ static void gpu_realize(VMBusDevice *dev, Error **errp)
                     ASB_SURFACE_POOL_FEATURE_EXACT_RPC_PROCESS |
                     ASB_SURFACE_POOL_FEATURE_CLIENT_EXIT |
                     ASB_SURFACE_POOL_FEATURE_WRITE_COMBINE |
-                    (gpu_system_memory_capable() ? ASB_SURFACE_POOL_FEATURE_SYSTEM_MEMORY : 0) |
+                    (gpu_system_memory_backing_valid() ? ASB_SURFACE_POOL_FEATURE_SYSTEM_MEMORY : 0) |
                     (s->host->budget ? ASB_SURFACE_POOL_FEATURE_DEDICATED_LIMIT : 0) |
 #ifdef ASB_EXTERNAL_HEAPS
                     (gpu_external_capable(s->host) ? ASB_SURFACE_POOL_FEATURE_EXTERNAL_HEAP : 0) |
