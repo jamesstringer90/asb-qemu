@@ -2195,7 +2195,7 @@ static void gpadl_teardown_barrier(void *opaque)
     VMBusGpadlTeardown *teardown = opaque;
     VMBusChannel *chan = teardown->chan;
     VMBusDeviceClass *vdc = VMBUS_DEVICE_GET_CLASS(chan->dev);
-    if (chan->id == teardown->child_relid && vdc->gpadl_revoke) {
+    if (teardown->child_relid && chan->id == teardown->child_relid && vdc->gpadl_revoke) {
         vdc->gpadl_revoke(chan, teardown->id);
     }
 }
@@ -2220,7 +2220,7 @@ static void handle_gpadl_teardown(VMBus *vmbus,
             return;
         }
         gpadl->state = VMGPADL_TEARINGDOWN;
-        child_relid = gpadl->child_relid;
+        child_relid = gpadl->ram_pins ? gpadl->child_relid : 0;
     }
     VMBusChannel *chan;
 

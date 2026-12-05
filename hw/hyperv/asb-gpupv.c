@@ -2773,6 +2773,8 @@ static void gpu_control_start(void *opaque)
         exit(EXIT_FAILURE);
     }
     aio_wait_bh_oneshot(s->host->ctx, gpu_control_attach, s->host);
+    smp_wmb();
+    header->magic = cpu_to_le64(ASB_SURFACE_POOL_MAGIC);
 }
 #endif
 
@@ -7093,11 +7095,11 @@ static void gpu_realize(VMBusDevice *dev, Error **errp)
                     (gpu_external_capable(s->host) ? ASB_SURFACE_POOL_FEATURE_EXTERNAL_HEAP : 0) |
 #endif
                     (qatomic_read(&gpu_clock_source) ? ASB_SURFACE_POOL_FEATURE_CLOCK_CONTROL : 0));
-    smp_wmb();
-    header->magic = cpu_to_le64(ASB_SURFACE_POOL_MAGIC);
 #ifdef CONFIG_DARWIN
     asb_gpu_rendezvous_set_control_start(gpu_control_start, s);
 #else
+    smp_wmb();
+    header->magic = cpu_to_le64(ASB_SURFACE_POOL_MAGIC);
     aio_wait_bh_oneshot(s->host->ctx, gpu_control_attach, s->host);
 #endif
 }
