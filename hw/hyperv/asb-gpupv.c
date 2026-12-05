@@ -3613,7 +3613,8 @@ static bool gpu_surface_valid(const AsbGpuHost *host, const AsbStandardSurface *
                host->surface_bytes >= ASB_SURFACE_POOL_DATA &&
                bytes <= host->surface_bytes - ASB_SURFACE_POOL_DATA &&
                !(bytes % 65536) && !v->width &&
-               !v->height && !v->format && !v->row_pitch && !v->flags && !v->resource_key &&
+               !v->height && !v->format && !v->row_pitch &&
+               !(le32_to_cpu(v->flags) & ~ASB_SURFACE_CPU_WRITE_COMBINE) && !v->resource_key &&
                !v->slot && !v->epoch;
     }
     uint32_t width = le32_to_cpu(v->width), height = le32_to_cpu(v->height);
@@ -3802,7 +3803,7 @@ static uint32_t gpu_external_heap_admit(AsbGpuControl *c, AsbGpuRpcCompletion *p
         surface->magic != cpu_to_le64(ASB_STANDARD_SURFACE_MAGIC) ||
         surface->version != cpu_to_le32(ASB_STANDARD_SURFACE_VERSION) ||
         surface->kind != cpu_to_le32(ASB_SURFACE_KIND_BUFFER) ||
-        surface->flags != cpu_to_le32(ASB_SURFACE_EXTERNAL_HEAP) ||
+        (le32_to_cpu(surface->flags) & ~ASB_SURFACE_CPU_WRITE_COMBINE) != ASB_SURFACE_EXTERNAL_HEAP ||
         surface->width || surface->height || surface->format || surface->row_pitch ||
         surface->resource_key || surface->slot || surface->epoch ||
         !bytes || (bytes & 65535)) {
@@ -4188,12 +4189,11 @@ static unsigned gpu_surface_create(AsbGpuPv *s, VMBusChanReq *req, const uint8_t
     stl_le_p(response + 8, flags & 2 ? a->resource : 0);
     stl_le_p(response + 16, a->handle);
     stl_le_p(response + 20, sizeof(AsbStandardSurface));
-    /* GPU aperture storage is coherent RAM. CPU-visible buffer allocations
-     * must request cached Lock2 mappings, not a device-memory shadow. */
     stl_le_p(response + 24,
              (ldl_le_p(data + 64) & 1u) |
-                 (le32_to_cpu(description.kind) == ASB_SURFACE_KIND_BUFFER ||
-                          le32_to_cpu(description.kind) == ASB_SURFACE_KIND_STAGING
+                 ((le32_to_cpu(description.kind) == ASB_SURFACE_KIND_BUFFER ||
+                          le32_to_cpu(description.kind) == ASB_SURFACE_KIND_STAGING) &&
+                     !(le32_to_cpu(description.flags) & ASB_SURFACE_CPU_WRITE_COMBINE)
                       ? (1u << 19)
                       : 0));
     stq_le_p(response + 32, le64_to_cpu(description.bytes));
@@ -6795,6 +6795,7 @@ static void gpu_realize(VMBusDevice *dev, Error **errp)
                     ASB_SURFACE_POOL_FEATURE_BACKING_ACCOUNTING |
                     ASB_SURFACE_POOL_FEATURE_EXACT_RPC_PROCESS |
                     ASB_SURFACE_POOL_FEATURE_CLIENT_EXIT |
+                    ASB_SURFACE_POOL_FEATURE_WRITE_COMBINE |
                     (s->host->budget ? ASB_SURFACE_POOL_FEATURE_DEDICATED_LIMIT : 0) |
 #ifdef ASB_EXTERNAL_HEAPS
                     (gpu_external_capable(s->host) ? ASB_SURFACE_POOL_FEATURE_EXTERNAL_HEAP : 0) |
