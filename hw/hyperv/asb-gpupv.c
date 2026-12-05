@@ -10,6 +10,7 @@
 #include "qemu/aio-wait.h"
 #include "qemu/sockets.h"
 #include "qemu/cutils.h"
+#include "qemu/units.h"
 #include "hw/hyperv/asb-gpupv.h"
 #include "qapi/error.h"
 #include "hw/core/qdev-properties.h"
@@ -68,6 +69,7 @@
 #define DXG_GET_STANDARD_ALLOCATION_DATA 39
 #define DXG_GET_NODE_METADATA 44
 #define DXG_QUERY_STATISTICS 48
+#define DXG_CHANGE_VIDEO_MEMORY_RESERVATION 49
 #define DXG_GET_DRIVER_STORE_FILE 53
 #define DXG_GET_NEXT_HARDLINK 55
 #define DXG_QUERY_CLOCK_CALIBRATION 62
@@ -147,6 +149,7 @@ typedef struct AsbGpuProcess {
     uint64_t process_id;
     uint8_t flags;
     AsbGpuClockMapping clock[2];
+    uint64_t memory_reservation[2][2];
 } AsbGpuProcess;
 
 typedef struct AsbGpuDevice {
@@ -576,6 +579,11 @@ static void gpu_process_free(gpointer opaque)
     }
     AsbGpuHost *host = process->host;
     if (process->published) {
+        for (unsigned adapter = 0; adapter < ARRAY_SIZE(process->memory_reservation); adapter++) {
+            if (process->memory_reservation[adapter][0] || process->memory_reservation[adapter][1]) {
+                host->budget_change_pending = host->global_channel != NULL;
+            }
+        }
         if (host->surface_ram) {
             AsbGpuProcessSlot *entry = gpu_process_entry(host, process->slot);
             qatomic_store_release(&entry->key, 0);
@@ -963,6 +971,7 @@ typedef struct AsbGpuControl {
     int listener, connection;
     char *path;
     uint64_t epoch, rpc_features;
+    uint64_t local_memory_budget;
     uint8_t input[sizeof(AsbGpuControlMessage)];
     unsigned input_bytes, output_bytes, output_head, output_count, pending_count;
     AsbGpuControlOutput output[ASB_GPU_CONTROL_MAX_PENDING];
@@ -985,16 +994,35 @@ typedef struct AsbGpuControl {
 static void gpu_surface_collect_retired(AsbGpuHost *host, unsigned slot);
 static void gpu_surface_backing_unref(gpointer opaque);
 
+static uint64_t gpu_reservation_available(const AsbGpuControl *c,
+                                          const AsbGpuProcess *process,
+                                          unsigned segment, uint64_t capacity)
+{
+    GHashTableIter iter;
+    gpointer opaque;
+    g_hash_table_iter_init(&iter, c->host->processes);
+    while (g_hash_table_iter_next(&iter, NULL, &opaque)) {
+        const AsbGpuProcess *owner = opaque;
+        for (unsigned adapter = 0; adapter < ARRAY_SIZE(owner->memory_reservation); adapter++) {
+            if (owner != process || adapter != c->adapter) {
+                capacity -= MIN(capacity, owner->memory_reservation[adapter][segment]);
+            }
+        }
+    }
+    return capacity;
+}
+
 static uint64_t gpu_surface_process_usage(const AsbGpuHost *host,
-                                          uint32_t process, unsigned adapter)
+                                          uint32_t process, unsigned adapter,
+                                          bool system)
 {
     uint64_t usage = 0;
     for (unsigned i = 0; i < ASB_SURFACE_POOL_SLOTS; i++) {
         const AsbGpuSurfaceBacking *backing = host->surface_backings[i];
         if (backing && backing->published && backing->owner_process == process &&
             backing->owner_adapter == adapter &&
-            !(le32_to_cpu(backing->surface.flags) & ASB_SURFACE_SYSTEM_MEMORY)) {
-            usage += ROUND_UP(le64_to_cpu(backing->surface.bytes), 65536);
+            !!(le32_to_cpu(backing->surface.flags) & ASB_SURFACE_SYSTEM_MEMORY) == system) {
+            usage += MIN(ROUND_UP(le64_to_cpu(backing->surface.bytes), 65536), UINT64_MAX - usage);
         }
     }
     return usage;
@@ -1347,6 +1375,30 @@ static bool gpu_system_memory_capable(void)
     return false;
 #endif
 }
+static uint64_t gpu_system_memory_budget(const AsbGpuControl *c)
+{
+    if (!c || !c->epoch || !(c->rpc_features & ASB_GPU_CONTROL_FEATURE_SYSTEM_MEMORY) ||
+        !current_machine || !current_machine->ram) {
+        return 0;
+    }
+    uint64_t bytes = memory_region_size(current_machine->ram);
+    uint64_t beyond = bytes > 16 * GiB ? bytes - 16 * GiB : 0;
+    return MIN(bytes - bytes / 5, MAX(bytes / 2, beyond)) & ~UINT64_C(65535);
+}
+
+static bool gpu_memory_reservations_supported(const AsbGpuControl *c)
+{
+    return c && c->epoch && c->host->budget &&
+           (c->rpc_features & ASB_GPU_CONTROL_FEATURE_SYSTEM_MEMORY) &&
+           (c->rpc_features & ASB_GPU_CONTROL_FEATURE_DEDICATED_LIMIT) &&
+           (c->rpc_features & ASB_GPU_CONTROL_FEATURE_MEMORY_INFO);
+}
+
+static uint64_t gpu_reservation_capacity(const AsbGpuControl *c, unsigned segment)
+{
+    return segment ? gpu_system_memory_budget(c) : c->local_memory_budget;
+}
+
 static bool gpu_clock_sample(uint64_t host_ns, AsbGpuPvClockSample *sample);
 static void gpu_control_fail_queue(AsbGpuControl *c, uint64_t queue);
 static void gpu_future_flush(AsbGpuControl *c);
@@ -2145,6 +2197,7 @@ static void gpu_control_disconnect(AsbGpuControl *c)
         }
     }
     c->epoch = c->rpc_features = 0;
+    c->local_memory_budget = 0;
     AsbGpuControl *other = c->host->controls[1 - c->adapter];
     if (!other || !other->epoch) {
         c->host->budget_change_pending = false;
@@ -2438,6 +2491,7 @@ static void gpu_control_read(void *opaque)
                                          !(features & ~allowed_features)))) {
             c->epoch = le64_to_cpu(m.epoch);
             c->rpc_features = le64_to_cpu(m.value);
+            c->local_memory_budget = c->host->budget ? c->host->budget->page->capacity : 0;
             if (c->host->surface_ram && c->epoch == c->host->surface_epoch &&
                 (c->rpc_features & ASB_GPU_RPC_FEATURE)) {
                 AsbSurfacePoolHeader *header = (void *)c->host->surface_ram;
@@ -2582,12 +2636,32 @@ static void gpu_control_read(void *opaque)
                         gpu_control_disconnect(c);
                         return;
                     }
-                    p->memory_values[0] = m.object;
-                    if (accounting && !m.status && !p->message.value) {
-                        uint32_t process = le64_to_cpu(p->message.client);
-                        uint64_t shared = gpu_surface_process_usage(c->host, process, c->adapter);
-                        usage += MIN(shared, UINT64_MAX - usage);
+                    const unsigned segment = le64_to_cpu(p->message.value);
+                    if (!m.status) {
+                        uint32_t handle = le64_to_cpu(p->message.client);
+                        AsbGpuProcess *process = g_hash_table_lookup(c->host->processes,
+                            GUINT_TO_POINTER(handle));
+                        if (segment) {
+                            budget = gpu_system_memory_budget(c);
+                            if (budget) {
+                                usage = gpu_surface_process_usage(c->host, handle, c->adapter, true);
+                            }
+                        } else {
+                            if (c->host->budget) {
+                                budget = MIN(budget, c->host->budget->page->capacity);
+                                c->local_memory_budget = budget;
+                            }
+                            if (accounting) {
+                                uint64_t shared = gpu_surface_process_usage(c->host, handle, c->adapter, false);
+                                usage += MIN(shared, UINT64_MAX - usage);
+                            }
+                        }
+                        if (gpu_memory_reservations_supported(c) && process && process->published) {
+                            p->memory_values[2] = cpu_to_le64(process->memory_reservation[c->adapter][segment]);
+                            p->memory_values[3] = cpu_to_le64(gpu_reservation_available(c, process, segment, budget));
+                        }
                     }
+                    p->memory_values[0] = cpu_to_le64(budget);
                     p->memory_values[1] = cpu_to_le64(usage);
                     p->message.status = m.status;
                     p->ready = true;
@@ -5893,6 +5967,33 @@ static unsigned gpu_response(AsbGpuPv *s, VMBusChanReq *req, uint8_t response[AS
         trace_asb_gpupv_adapter(maximum, minimum, DXG_INTERFACE_VERSION, *status);
         return 16;
     }
+    if (*command == DXG_CHANGE_VIDEO_MEMORY_RESERVATION) {
+        AsbGpuControl *c = gpu_adapter_control(s);
+        *status = STATUS_INVALID_PARAMETER;
+        if (ASB_GPUPV_GET_CLASS(s)->global || !s->host || !s->adapter_opens ||
+            !qatomic_read(&s->driver_package_enabled) || !req->need_comp ||
+            req->msglen - *offset != 56) {
+            goto status_only;
+        }
+        const uint8_t *args = data + *offset;
+        uint32_t handle = ldl_le_p(args + 8);
+        uint64_t target = ldq_le_p(args + 24);
+        unsigned segment = ldl_le_p(args + 36);
+        uint64_t reservation = ldq_le_p(args + 40);
+        AsbGpuProcess *process = g_hash_table_lookup(s->host->processes, GUINT_TO_POINTER(handle));
+        if (!process || !process->published || (target && target != handle) ||
+            ldl_le_p(args + 32) != gpu_adapter_handle(s) || segment > 1 || ldl_le_p(args + 48)) {
+            goto status_only;
+        }
+        *status = STATUS_NOT_SUPPORTED;
+        if (!gpu_memory_reservations_supported(c)) {
+            goto status_only;
+        }
+        uint64_t capacity = gpu_reservation_capacity(c, segment);
+        uint64_t available = gpu_reservation_available(c, process, segment, capacity);
+        *status = reservation <= available ? 0 : STATUS_INVALID_PARAMETER;
+        goto status_only;
+    }
     if (*command == DXG_CLOSE_ADAPTER) {
         if (req->msglen - *offset >= 28 && s->adapter_opens &&
             ldl_le_p(data + *offset + 24) == gpu_adapter_handle(s)) {
@@ -6039,7 +6140,9 @@ static unsigned gpu_response(AsbGpuPv *s, VMBusChanReq *req, uint8_t response[AS
             if (s->host && s->host->surface_ram) {
                 stq_le_p(response + 4, s->host->surface_bytes - ASB_SURFACE_POOL_DATA);
             }
-            trace_asb_gpupv_segment_sizes(ldq_le_p(response + 4), 0, 0);
+            uint64_t shared = gpu_system_memory_budget(gpu_adapter_control(s));
+            stq_le_p(response + 20, shared);
+            trace_asb_gpupv_segment_sizes(ldq_le_p(response + 4), 0, shared);
             *status = 0;
         } else if (qatomic_read(&s->driver_package_enabled) && query == 5 && bytes == 12) {
             memset(response + 4, 0, 12);
@@ -6512,6 +6615,16 @@ static void gpu_notify(VMBusChannel *chan)
                 gpu_surface_destroy_commit(s->host, (uint8_t *)req->msg + offset);
             } else if (command == DXG_OPEN_ADAPTER) {
                 s->adapter_opens++;
+            } else if (command == DXG_CHANGE_VIDEO_MEMORY_RESERVATION) {
+                const uint8_t *args = (uint8_t *)req->msg + offset;
+                AsbGpuProcess *process = g_hash_table_lookup(s->host->processes,
+                    GUINT_TO_POINTER(ldl_le_p(args + 8)));
+                unsigned adapter = gpu_adapter_index(s), segment = ldl_le_p(args + 36);
+                uint64_t reservation = ldq_le_p(args + 40);
+                if (process->memory_reservation[adapter][segment] != reservation) {
+                    process->memory_reservation[adapter][segment] = reservation;
+                    s->host->budget_change_pending = s->host->global_channel != NULL;
+                }
             } else if (command == DXG_CLOSE_ADAPTER) {
                 s->adapter_opens--;
             } else if (command == DXG_SET_IO_SPACE) {
@@ -6686,6 +6799,19 @@ static int gpu_open(VMBusChannel *chan)
 
 static void gpu_clear_devices(AsbGpuPv *s)
 {
+    if (!ASB_GPUPV_GET_CLASS(s)->global) {
+        GHashTableIter iter;
+        gpointer opaque;
+        unsigned adapter = gpu_adapter_index(s);
+        g_hash_table_iter_init(&iter, s->host->processes);
+        while (g_hash_table_iter_next(&iter, NULL, &opaque)) {
+            AsbGpuProcess *process = opaque;
+            if (process->memory_reservation[adapter][0] || process->memory_reservation[adapter][1]) {
+                memset(process->memory_reservation[adapter], 0, sizeof(process->memory_reservation[adapter]));
+                s->host->budget_change_pending = s->host->global_channel != NULL;
+            }
+        }
+    }
     if (!ASB_GPUPV_GET_CLASS(s)->global && s->host->controls[1]) {
         GHashTableIter iter;
         gpointer opaque;
