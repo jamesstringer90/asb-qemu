@@ -56,6 +56,7 @@ struct VMBusGpadl {
     QTAILQ_ENTRY(VMBusGpadl) link;
     VMBus *vmbus;
     unsigned refcount;
+    unsigned ram_pins;
 };
 
 /*
@@ -491,6 +492,91 @@ static inline void gpadl_iter_end_io(GpadlIter *iter)
 
 static void vmbus_resched(VMBus *vmbus);
 static void vmbus_msg_cb(void *data, int status);
+
+GArray *vmbus_gpadl_pin_ram(VMBusChannel *chan, VMBusGpadl *gpadl,
+                          MemoryRegion *ram, uint64_t bytes, uint64_t page_size)
+{
+    if (!gpadl || !ram || !memory_region_is_ram(ram) ||
+        memory_region_is_ram_device(ram) || memory_region_is_rom(ram) ||
+        !bytes || page_size < TARGET_PAGE_SIZE || page_size % TARGET_PAGE_SIZE ||
+        (page_size & (page_size - 1)) || bytes % page_size ||
+        bytes / TARGET_PAGE_SIZE > gpadl->num_gfns) {
+        return NULL;
+    }
+    {
+        QEMU_LOCK_GUARD(&chan->vmbus->gpadl_lock);
+        if (gpadl->vmbus != chan->vmbus || gpadl->child_relid != chan->id ||
+            gpadl->state != VMGPADL_ALIVE || !gpadl_full(gpadl) ||
+            gpadl->ram_pins == UINT_MAX || gpadl->refcount == UINT_MAX) {
+            return NULL;
+        }
+        gpadl->ram_pins++;
+        gpadl->refcount++;
+    }
+
+    GArray *ranges = g_array_new(false, false, sizeof(VMBusRamRange));
+    const uint64_t ram_bytes = memory_region_size(ram);
+    uint64_t group = 0;
+    RCU_READ_LOCK_GUARD();
+    for (uint64_t pos = 0; pos < bytes; pos += TARGET_PAGE_SIZE) {
+        uint64_t gfn = gpadl->gfns[pos / TARGET_PAGE_SIZE];
+        if (gfn > UINT64_MAX / TARGET_PAGE_SIZE) {
+            goto invalid;
+        }
+        hwaddr offset, length = TARGET_PAGE_SIZE;
+        MemoryRegion *region = address_space_translate(chan->dev->dma_as,
+            gfn * TARGET_PAGE_SIZE, &offset, &length, true, MEMTXATTRS_UNSPECIFIED);
+        if (region != ram || length != TARGET_PAGE_SIZE ||
+            offset > ram_bytes || TARGET_PAGE_SIZE > ram_bytes - offset) {
+            goto invalid;
+        }
+        uint64_t part = pos % page_size;
+        if (!part) {
+            if (offset % page_size || page_size > ram_bytes - offset) {
+                goto invalid;
+            }
+            group = offset;
+        } else if (offset != group + part) {
+            goto invalid;
+        }
+        if (part == page_size - TARGET_PAGE_SIZE) {
+            VMBusRamRange range = {group, page_size};
+            if (ranges->len) {
+                VMBusRamRange *last = &g_array_index(ranges, VMBusRamRange, ranges->len - 1);
+                if (last->offset + last->bytes == group) {
+                    last->bytes += page_size;
+                    continue;
+                }
+            }
+            g_array_append_val(ranges, range);
+        }
+    }
+    return ranges;
+
+invalid:
+    g_array_unref(ranges);
+    vmbus_gpadl_unpin_ram(gpadl);
+    return NULL;
+}
+
+void vmbus_gpadl_unpin_ram(VMBusGpadl *gpadl)
+{
+    if (!gpadl) {
+        return;
+    }
+    VMBus *vmbus = gpadl->vmbus;
+    bool resume;
+    {
+        QEMU_LOCK_GUARD(&vmbus->gpadl_lock);
+        assert(gpadl->ram_pins);
+        gpadl->ram_pins--;
+        resume = !gpadl->ram_pins && gpadl->state == VMGPADL_TEARINGDOWN;
+        put_gpadl_locked(gpadl);
+    }
+    if (resume) {
+        vmbus_resched(vmbus);
+    }
+}
 
 ssize_t vmbus_gpadl_to_buf(VMBusChannel *chan, VMBusGpadl *gpadl,
                           uint32_t off, void *buf, uint32_t len)
@@ -2098,8 +2184,20 @@ static bool complete_create_gpadl(VMBus *vmbus)
     g_assert_not_reached();
 }
 
+typedef struct VMBusGpadlTeardown {
+    VMBusChannel *chan;
+    uint32_t id;
+    uint32_t child_relid;
+} VMBusGpadlTeardown;
+
 static void gpadl_teardown_barrier(void *opaque)
 {
+    VMBusGpadlTeardown *teardown = opaque;
+    VMBusChannel *chan = teardown->chan;
+    VMBusDeviceClass *vdc = VMBUS_DEVICE_GET_CLASS(chan->dev);
+    if (chan->id == teardown->child_relid && vdc->gpadl_revoke) {
+        vdc->gpadl_revoke(chan, teardown->id);
+    }
 }
 
 static void handle_gpadl_teardown(VMBus *vmbus,
@@ -2107,6 +2205,7 @@ static void handle_gpadl_teardown(VMBus *vmbus,
                                   uint32_t msglen)
 {
     VMBusGpadl *gpadl;
+    uint32_t child_relid;
 
     if (msglen < sizeof(*msg) || !vmbus_initialized(vmbus)) {
         return;
@@ -2121,12 +2220,14 @@ static void handle_gpadl_teardown(VMBus *vmbus,
             return;
         }
         gpadl->state = VMGPADL_TEARINGDOWN;
+        child_relid = gpadl->child_relid;
     }
     VMBusChannel *chan;
 
     QTAILQ_FOREACH(chan, &vmbus->channel_list, link) {
         if (chan->ctx) {
-            aio_wait_bh_oneshot(chan->ctx, gpadl_teardown_barrier, NULL);
+            VMBusGpadlTeardown teardown = {chan, msg->gpadl_id, child_relid};
+            aio_wait_bh_oneshot(chan->ctx, gpadl_teardown_barrier, &teardown);
         }
     }
     vmbus->state = VMBUS_TEARDOWN_GPADL;
@@ -2143,6 +2244,10 @@ static void send_teardown_gpadl(VMBus *vmbus)
     qemu_mutex_lock(&vmbus->gpadl_lock);
     QTAILQ_FOREACH(gpadl, &vmbus->gpadl_list, link) {
         if (gpadl->state == VMGPADL_TEARINGDOWN) {
+            if (gpadl->ram_pins) {
+                qemu_mutex_unlock(&vmbus->gpadl_lock);
+                return;
+            }
             msg.gpadl_id = gpadl->id;
             found = true;
             break;

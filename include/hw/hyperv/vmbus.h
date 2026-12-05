@@ -43,6 +43,10 @@ typedef struct VMBusChannel VMBusChannel;
 
 typedef void(*VMBusChannelNotifyCb)(struct VMBusChannel *chan);
 
+typedef struct VMBusRamRange {
+    uint64_t offset, bytes;
+} VMBusRamRange;
+
 struct VMBusDeviceClass {
     DeviceClass parent;
 
@@ -75,6 +79,7 @@ struct VMBusDeviceClass {
      * side, when there's work to do with the data in the channel ring buffers.
      */
     VMBusChannelNotifyCb chan_notify_cb;
+    void (*gpadl_revoke)(VMBusChannel *chan, uint32_t gpadl_id);
     /* Presence opts a bounded, nonblocking worker into BQL-owned vCPU
      * dispatch. The predicate may select reactor dispatch at runtime. */
     bool (*chan_notify_vcpu_enabled)(VMBusDevice *dev);
@@ -204,6 +209,10 @@ void vmbus_put_gpadl(VMBusGpadl *gpadl);
  * @gpadl must be valid.
  */
 uint32_t vmbus_gpadl_len(VMBusGpadl *gpadl);
+
+GArray *vmbus_gpadl_pin_ram(VMBusChannel *chan, VMBusGpadl *gpadl,
+                          MemoryRegion *ram, uint64_t bytes, uint64_t page_size);
+void vmbus_gpadl_unpin_ram(VMBusGpadl *gpadl);
 
 /* Copy exactly len bytes from a live GPADL into host storage. */
 ssize_t vmbus_gpadl_to_buf(VMBusChannel *chan, VMBusGpadl *gpadl,
