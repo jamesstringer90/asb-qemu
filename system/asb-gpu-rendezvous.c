@@ -5,6 +5,14 @@
 
 static mach_port_t rendezvous_endpoint = MACH_PORT_NULL;
 static mach_port_t receive_port = MACH_PORT_NULL;
+static void (*control_start)(void *);
+static void *control_opaque;
+
+void asb_gpu_rendezvous_set_control_start(void (*start)(void *), void *opaque)
+{
+    control_start = start;
+    control_opaque = opaque;
+}
 
 void asb_gpu_rendezvous_close_receive(void)
 {
@@ -77,6 +85,12 @@ void asb_gpu_rendezvous_prepare(void)
 
 void asb_gpu_rendezvous_publish(void)
 {
+    if (control_start) {
+        void (*start)(void *) = control_start;
+        void *opaque = control_opaque;
+        asb_gpu_rendezvous_set_control_start(NULL, NULL);
+        start(opaque);
+    }
     if (!MACH_PORT_VALID(rendezvous_endpoint)) {
         return;
     }

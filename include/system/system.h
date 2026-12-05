@@ -29,6 +29,7 @@ void qemu_init_subsystems(void);
 #ifdef CONFIG_DARWIN
 void asb_gpu_rendezvous_prepare(void);
 void asb_gpu_rendezvous_publish(void);
+void asb_gpu_rendezvous_set_control_start(void (*start)(void *), void *opaque);
 void asb_gpu_rendezvous_close_receive(void);
 uint32_t asb_gpu_rendezvous_receive_port(void);
 uint32_t asb_gpu_rendezvous_receive_external(uint64_t epoch, uint64_t client,

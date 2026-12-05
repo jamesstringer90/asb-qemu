@@ -1319,9 +1319,9 @@ static bool gpu_control_send_payload(AsbGpuControl *c, const AsbGpuControlMessag
 static void gpu_system_heap_release_pin(AsbGpuSurfaceBacking *backing);
 static bool gpu_surface_system_memory(const AsbGpuSurfaceBacking *backing);
 
+#ifdef CONFIG_DARWIN
 static bool gpu_system_memory_backing_valid(void)
 {
-#ifdef CONFIG_DARWIN
     MemoryRegion *ram = current_machine ? current_machine->ram : NULL;
     if (!ram || !current_machine->memdev ||
         !object_dynamic_cast(OBJECT(current_machine->memdev), "memory-backend-shm") ||
@@ -1336,10 +1336,8 @@ static bool gpu_system_memory_backing_valid(void)
     return fd >= 0 && !fstat(fd, &info) &&
            proc_pidfdinfo(getpid(), fd, PROC_PIDFDPSHMINFO, &shm, sizeof(shm)) == sizeof(shm) &&
            info.st_size >= 0 && (uint64_t)info.st_size == memory_region_size(ram);
-#else
-    return false;
-#endif
 }
+#endif
 
 static bool gpu_system_memory_capable(void)
 {
@@ -2762,6 +2760,22 @@ static void gpu_control_attach(void *opaque)
     }
 }
 
+#ifdef CONFIG_DARWIN
+static void gpu_control_start(void *opaque)
+{
+    AsbGpuPv *s = opaque;
+    AsbSurfacePoolHeader *header = (void *)s->host->surface_ram;
+    if (gpu_system_memory_capable()) {
+        qatomic_or(&header->features, cpu_to_le32(ASB_SURFACE_POOL_FEATURE_SYSTEM_MEMORY));
+    }
+    if (!gpu_control_realize(s->host, s->surface_path, 0, &error_fatal) ||
+        (s->secondary_umd_path && !gpu_control_realize(s->host, s->surface_path, 1, &error_fatal))) {
+        exit(EXIT_FAILURE);
+    }
+    aio_wait_bh_oneshot(s->host->ctx, gpu_control_attach, s->host);
+}
+#endif
+
 static void gpu_control_unrealize_one(AsbGpuHost *host, unsigned adapter)
 {
     assert(in_aio_context_home_thread(host->ctx));
@@ -3719,17 +3733,15 @@ static void gpu_gpadl_revoke(VMBusChannel *chan, uint32_t gpadl_id)
 {
     AsbGpuPv *s = ASB_GPUPV(vmbus_channel_device(chan));
     AsbGpuHost *host = s->host;
-    if (!host || !host->surface_ram || ASB_GPUPV_GET_CLASS(s)->global) {
+    if (!host || !host->surface_ram || !ASB_GPUPV_GET_CLASS(s)->global) {
         return;
     }
-    unsigned adapter = gpu_adapter_index(s);
-    AsbGpuControl *c = host->controls[adapter];
     for (unsigned i = 0; i < ASB_SURFACE_POOL_SLOTS; i++) {
         AsbGpuSurfaceBacking *backing = host->surface_backings[i];
-        if (!backing || !backing->system_gpadl || backing->system_gpadl_id != gpadl_id ||
-            backing->owner_adapter != adapter) {
+        if (!backing || !backing->system_gpadl || backing->system_gpadl_id != gpadl_id) {
             continue;
         }
+        AsbGpuControl *c = host->controls[backing->owner_adapter];
         AsbSurfacePoolEntry *entry = gpu_surface_entry(host, i);
         __atomic_fetch_or(&entry->native_lease, ASB_SURFACE_LEASE_CLOSED, __ATOMIC_ACQ_REL);
         gpu_system_heap_release_pin(backing);
@@ -4874,14 +4886,16 @@ static unsigned gpu_surface_set_sysmem(AsbGpuPv *s, VMBusChanReq *req, const uin
     }
     if (gpu_surface_system_memory(a->backing)) {
         AsbGpuControl *c = gpu_adapter_control(s);
-        if (!gpu_system_memory_capable() || !c || c->connection < 0 ||
+        VMBusChannel *global = s->host->global_channel;
+        if (!global || !vmbus_channel_is_open(global) ||
+            !gpu_system_memory_capable() || !c || c->connection < 0 ||
             !(c->rpc_features & ASB_GPU_CONTROL_FEATURE_SYSTEM_MEMORY) ||
             c->output_count >= ASB_GPU_CONTROL_MAX_PENDING || a->backing->owner_adapter != c->adapter ||
             a->backing->system_gpadl || a->backing->system_gpadl_id) {
             *status = STATUS_NOT_SUPPORTED;
             goto done;
         }
-        GArray *ranges = vmbus_gpadl_pin_ram(req->chan, *pending, current_machine->ram,
+        GArray *ranges = vmbus_gpadl_pin_ram(global, *pending, current_machine->ram,
                                               bytes, qemu_real_host_page_size());
         if (!ranges) {
             *status = STATUS_NOT_SUPPORTED;
@@ -7031,6 +7045,7 @@ static void gpu_realize(VMBusDevice *dev, Error **errp)
         return;
     }
     s->host->surface_bytes = s->surface_bytes;
+#ifndef CONFIG_DARWIN
     if (!gpu_control_realize(s->host, s->surface_path, 0, errp) ||
         (s->secondary_umd_path && !gpu_control_realize(s->host, s->surface_path, 1, errp))) {
         aio_wait_bh_oneshot(s->host->ctx, gpu_control_unrealize, s->host);
@@ -7038,6 +7053,7 @@ static void gpu_realize(VMBusDevice *dev, Error **errp)
         s->host->surface_bytes = 0;
         return;
     }
+#endif
     s->host->surface_epoch = ((uint64_t)g_random_int() << 32) | g_random_int();
     if (!s->host->surface_epoch) {
         s->host->surface_epoch = 1;
@@ -7072,7 +7088,6 @@ static void gpu_realize(VMBusDevice *dev, Error **errp)
                     ASB_SURFACE_POOL_FEATURE_EXACT_RPC_PROCESS |
                     ASB_SURFACE_POOL_FEATURE_CLIENT_EXIT |
                     ASB_SURFACE_POOL_FEATURE_WRITE_COMBINE |
-                    (gpu_system_memory_backing_valid() ? ASB_SURFACE_POOL_FEATURE_SYSTEM_MEMORY : 0) |
                     (s->host->budget ? ASB_SURFACE_POOL_FEATURE_DEDICATED_LIMIT : 0) |
 #ifdef ASB_EXTERNAL_HEAPS
                     (gpu_external_capable(s->host) ? ASB_SURFACE_POOL_FEATURE_EXTERNAL_HEAP : 0) |
@@ -7080,7 +7095,11 @@ static void gpu_realize(VMBusDevice *dev, Error **errp)
                     (qatomic_read(&gpu_clock_source) ? ASB_SURFACE_POOL_FEATURE_CLOCK_CONTROL : 0));
     smp_wmb();
     header->magic = cpu_to_le64(ASB_SURFACE_POOL_MAGIC);
+#ifdef CONFIG_DARWIN
+    asb_gpu_rendezvous_set_control_start(gpu_control_start, s);
+#else
     aio_wait_bh_oneshot(s->host->ctx, gpu_control_attach, s->host);
+#endif
 }
 
 static void gpu_unrealize_context(void *opaque)
@@ -7097,6 +7116,9 @@ static void gpu_unrealize(VMBusDevice *dev)
     AsbGpuPv *s = ASB_GPUPV(dev);
     if (ASB_GPUPV_GET_CLASS(s)->global) {
         qatomic_set(&s->host->stopping, true);
+#ifdef CONFIG_DARWIN
+        asb_gpu_rendezvous_set_control_start(NULL, NULL);
+#endif
     }
     aio_wait_bh_oneshot(s->host->ctx, gpu_unrealize_context, s);
     if (ASB_GPUPV_GET_CLASS(s)->global && s->host->surface_ram) {
