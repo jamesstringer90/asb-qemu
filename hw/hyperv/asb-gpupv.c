@@ -210,7 +210,7 @@ typedef struct AsbGpuSurfaceBacking {
 typedef struct AsbGpuAllocation {
     uint32_t handle, resource, process, device, gpadl;
     uint64_t runtime_resource;
-    bool released;
+    bool released, opened;
     uint32_t reservation_device, reservation_resource;
     AsbGpuSurfaceBacking *backing;
 } AsbGpuAllocation;
@@ -3202,30 +3202,38 @@ static int gpu_control_escape(AsbGpuPv *s, VMBusChanReq *req)
         } else if (!m.object && !m.value && current && !admission && type == ASB_GPU_CONTROL_KICK &&
                    m.sequence) {
             p->ready = false;
-        } else if (m.object && !m.value && current && admission && !m.sequence &&
+        } else if (!m.object && !m.value && current && admission && !m.sequence &&
                    type == ASB_GPU_CONTROL_NATIVE_SHARE_OPEN &&
                    (c->rpc_features & ASB_GPU_CONTROL_FEATURE_NATIVE_ALLOCATION)) {
             p->message.status = cpu_to_le32(0x80070057);
-            uint64_t handle = le64_to_cpu(m.object);
             AsbGpuRpcClient *bound = g_hash_table_lookup(c->rpc_clients, &client);
-            AsbGpuAllocation *a = handle <= UINT32_MAX ?
-                g_hash_table_lookup(s->host->allocations, GUINT_TO_POINTER(handle)) : NULL;
-            AsbGpuDevice *runtime = a ? g_hash_table_lookup(s->host->devices, GUINT_TO_POINTER(a->device)) : NULL;
-            if (bound && bound->device == device && bound->process == process && runtime &&
-                runtime->process == process && runtime->adapter == c->adapter &&
-                a->process == process && !a->released && a->backing &&
-                a->backing->owner_adapter == c->adapter && a->backing->published &&
-                a->backing->shared_handle && gpu_surface_native(a->backing) &&
-                le32_to_cpu(a->backing->surface.kind) == ASB_SURFACE_KIND_NATIVE_HEAP &&
+            if (bound && bound->device == device && bound->process == process &&
                 gpu_native_allocation_description(&p->admission_surface, c) &&
-                !memcmp(&p->admission_surface, &a->backing->surface, sizeof(AsbStandardSurface)) &&
                 c->native_share_serial != UINT64_MAX) {
-                p->native_share_open = true;
-                p->message.sequence = cpu_to_le64(++c->native_share_serial);
-                p->message.object = a->backing->surface.resource_key;
-                p->surfaces[0] = a->backing;
-                p->surfaces[0]->refs++;
-                p->ready = false;
+                GHashTableIter iter;
+                gpointer entry;
+                g_hash_table_iter_init(&iter, s->host->native_resources);
+                while (g_hash_table_iter_next(&iter, NULL, &entry)) {
+                    AsbGpuAllocation *a = entry;
+                    if (a->process != process || !a->opened || a->released || !a->backing ||
+                        a->backing->owner_adapter != c->adapter || !a->backing->published ||
+                        !a->backing->shared_handle || !gpu_surface_native(a->backing) ||
+                        memcmp(&p->admission_surface, &a->backing->surface, sizeof(AsbStandardSurface))) {
+                        continue;
+                    }
+                    AsbGpuDevice *runtime =
+                        g_hash_table_lookup(s->host->devices, GUINT_TO_POINTER(a->device));
+                    if (!runtime || runtime->process != process || runtime->adapter != c->adapter) {
+                        continue;
+                    }
+                    p->native_share_open = true;
+                    p->message.sequence = cpu_to_le64(++c->native_share_serial);
+                    p->message.object = a->backing->surface.resource_key;
+                    p->surfaces[0] = a->backing;
+                    p->surfaces[0]->refs++;
+                    p->ready = false;
+                    break;
+                }
             }
         } else if (!m.object && !m.value && current && admission && !m.sequence &&
                    (type == ASB_GPU_CONTROL_RESERVE_SURFACE ||
@@ -4141,7 +4149,9 @@ static AsbGpuAllocation *gpu_surface_reserve_storage(AsbGpuHost *host,
         gpointer value;
         g_hash_table_iter_init(&iter, host->allocations);
         while (g_hash_table_iter_next(&iter, NULL, &value)) {
-            if (((AsbGpuAllocation *)value)->released) {
+            AsbGpuAllocation *a = value;
+            if (a->released &&
+                g_hash_table_lookup(host->native_resources, GUINT_TO_POINTER(a->resource)) != a) {
                 g_hash_table_iter_remove(&iter);
                 break;
             }
@@ -4558,9 +4568,7 @@ static void gpu_surface_clear(AsbGpuHost *host, uint32_t process, uint32_t devic
     while (g_hash_table_iter_next(&iter, NULL, &value)) {
         AsbGpuAllocation *a = value;
         if ((!process || a->process == process) && (!device || a->device == device)) {
-            if (a->backing && gpu_surface_native(a->backing)) {
-                g_hash_table_remove(host->native_resources, GUINT_TO_POINTER(a->resource));
-            }
+            g_hash_table_remove(host->native_resources, GUINT_TO_POINTER(a->resource));
             gpu_surface_release(host, a);
             g_hash_table_iter_remove(&iter);
         }
@@ -4921,6 +4929,7 @@ static unsigned gpu_surface_open(AsbGpuPv *s, VMBusChanReq *req, const uint8_t *
     a->process = process;
     a->device = device;
     a->backing = backing;
+    a->opened = true;
     backing->refs++;
     *pending = a;
     stl_le_p(response, a->resource);
@@ -5161,15 +5170,12 @@ static void gpu_surface_destroy_commit(AsbGpuHost *host, const uint8_t *data)
     uint32_t resource = ldl_le_p(data + 28);
     AsbGpuAllocation *a = gpu_surface_lookup(host, ldl_le_p(data + 8), ldl_le_p(data + 24),
                                              resource, resource ? 0 : ldl_le_p(data + 40));
-    bool native = a && a->backing && gpu_surface_native(a->backing);
-    if (native) {
-        g_hash_table_remove(host->native_resources, GUINT_TO_POINTER(a->resource));
-    }
     gpu_surface_release(host, a);
     /* Native Windows may close the resource, then send a separate allocation
      * close while unwinding a CDD device. Retain a small owned tombstone until
      * that close or device teardown, without retaining pixel storage. */
-    if (a && (!resource || native)) {
+    if (a && !resource) {
+        g_hash_table_remove(host->native_resources, GUINT_TO_POINTER(a->resource));
         g_hash_table_remove(host->allocations, GUINT_TO_POINTER(a->handle));
     }
 }
