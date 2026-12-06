@@ -763,7 +763,8 @@ static int ringbufs_init(VMBusChannel *chan)
     VMBusRecvRingBuf *recv_ringbuf = &chan->recv_ringbuf;
 
     if (chan->ringbuf_send_offset <= 1 ||
-        chan->gpadl->num_gfns <= chan->ringbuf_send_offset + 1) {
+        chan->ringbuf_send_offset >= chan->gpadl->num_gfns ||
+        chan->gpadl->num_gfns - chan->ringbuf_send_offset <= 1) {
         return -EINVAL;
     }
 

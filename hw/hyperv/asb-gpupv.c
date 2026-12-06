@@ -314,6 +314,7 @@ struct AsbGpuPv {
     AsbGpuPv *global_peer;
     MemoryRegion fence_memory;
     MemoryRegion surface_memory;
+    MemoryRegion surface_data;
     char *surface_path;
     uint64_t surface_bytes;
     bool dedicated_limit;
@@ -7546,8 +7547,12 @@ static void gpu_realize(VMBusDevice *dev, Error **errp)
         s->host->surface_bytes = 0;
         return;
     }
-    memory_region_add_subregion(get_system_memory(), ASB_GPUPV_MMIO_BASE + ASB_FENCE_RAM_SIZE,
-                                &s->surface_memory);
+    memory_region_init_alias(&s->surface_data, OBJECT(s), "asb-gpupv-surface-data",
+                             &s->surface_memory, ASB_SURFACE_POOL_DATA,
+                             s->surface_bytes - ASB_SURFACE_POOL_DATA);
+    memory_region_add_subregion(get_system_memory(),
+                                ASB_GPUPV_MMIO_BASE + ASB_FENCE_RAM_SIZE + ASB_SURFACE_POOL_DATA,
+                                &s->surface_data);
     s->host->surface_memory = &s->surface_memory;
     s->host->surface_ram = memory_region_get_ram_ptr(&s->surface_memory);
     memset(s->host->surface_ram, 0, ASB_SURFACE_POOL_DATA);
@@ -7604,7 +7609,7 @@ static void gpu_unrealize(VMBusDevice *dev)
     }
     aio_wait_bh_oneshot(s->host->ctx, gpu_unrealize_context, s);
     if (ASB_GPUPV_GET_CLASS(s)->global && s->host->surface_ram) {
-        memory_region_del_subregion(get_system_memory(), &s->surface_memory);
+        memory_region_del_subregion(get_system_memory(), &s->surface_data);
         s->host->surface_ram = NULL;
     }
     if (ASB_GPUPV_GET_CLASS(s)->global && s->host && s->host->fence_mapped) {
