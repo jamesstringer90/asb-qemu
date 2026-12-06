@@ -16,11 +16,13 @@
 #define ASB_SURFACE_CPU_WRITE_COMBINE 8u
 #define ASB_SURFACE_WRITE_WATCH 16u
 #define ASB_SURFACE_SYSTEM_MEMORY 32u
+#define ASB_SURFACE_NATIVE_ALLOCATION 64u
 /* Request-only flag. The key/slot/epoch identify reserved storage, not a
  * published allocation. CreateAllocation consumes it and clears this flag. */
 #define ASB_SURFACE_RESERVED UINT32_C(0x80000000)
 #define ASB_SURFACE_KIND_BUFFER 3u
 #define ASB_SURFACE_KIND_STAGING 4u
+#define ASB_SURFACE_KIND_NATIVE_HEAP 5u
 #define ASB_SURFACE_POOL_FEATURE_BUFFERS 1u
 #define ASB_SURFACE_POOL_FEATURE_ADMISSION 2u
 #define ASB_SURFACE_POOL_FEATURE_NATIVE_LEASES 4u
@@ -39,6 +41,7 @@
 #define ASB_SURFACE_POOL_FEATURE_CLIENT_EXIT 32768u
 #define ASB_SURFACE_POOL_FEATURE_WRITE_COMBINE 65536u
 #define ASB_SURFACE_POOL_FEATURE_SYSTEM_MEMORY 131072u
+#define ASB_SURFACE_POOL_FEATURE_NATIVE_ALLOCATION 262144u
 static inline uint32_t asb_surface_format_bytes(uint32_t format)
 {
     switch (format) {
@@ -81,6 +84,15 @@ typedef struct AsbStandardSurface {
     uint32_t flags, slot;
     uint64_t epoch;
 } AsbStandardSurface;
+typedef struct AsbNativeHeapDescription {
+    uint64_t magic;
+    uint32_t version, kind;
+    uint64_t logical_bytes;
+    uint32_t resource_flags, alignment;
+    uint64_t bytes, resource_key;
+    uint32_t flags, slot;
+    uint64_t epoch;
+} AsbNativeHeapDescription;
 typedef struct AsbSurfacePoolHeader {
     uint64_t magic, epoch, bytes;
     uint32_t version, slots;
@@ -128,6 +140,7 @@ typedef struct AsbGpuProcessSlot {
 } AsbGpuProcessSlot;
 #ifdef __cplusplus
 static_assert(sizeof(AsbStandardSurface) == 64, "standard surface ABI");
+static_assert(sizeof(AsbNativeHeapDescription)==sizeof(AsbStandardSurface), "native heap ABI");
 static_assert(sizeof(AsbSurfacePoolHeader) == 64 && sizeof(AsbSurfacePoolEntry) == 128,
               "surface pool ABI");
 static_assert(sizeof(AsbGpuProcessSlot) == 32 &&
@@ -136,6 +149,7 @@ static_assert(sizeof(AsbGpuProcessSlot) == 32 &&
               "process pool bounds");
 #else
 _Static_assert(sizeof(AsbStandardSurface) == 64, "standard surface ABI");
+_Static_assert(sizeof(AsbNativeHeapDescription)==sizeof(AsbStandardSurface), "native heap ABI");
 _Static_assert(sizeof(AsbSurfacePoolHeader) == 64 && sizeof(AsbSurfacePoolEntry) == 128,
                "surface pool ABI");
 _Static_assert(sizeof(AsbGpuProcessSlot) == 32 &&

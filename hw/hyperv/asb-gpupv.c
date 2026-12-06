@@ -193,7 +193,7 @@ typedef struct AsbGpuSurfaceBacking {
     unsigned refs;
     bool published, storage_held;
     uint32_t slot, flags, shared_handle;
-    uint64_t offset;
+    uint64_t offset, native_client;
     AsbStandardSurface surface;
     AsbGpuBudgetCharge *charge;
     GBytes *runtime_data;
@@ -276,6 +276,7 @@ typedef struct AsbGpuHost {
     uint64_t next_event_id;
     bool budget_change_pending;
     GHashTable *allocations, *surface_reservations;
+    GHashTable *native_resources;
     GHashTable *shared_surfaces, *nt_surface_shares;
     uint32_t next_allocation_handle, next_resource_handle;
     uint32_t next_nt_surface_handle;
@@ -903,7 +904,7 @@ typedef struct AsbGpuRpcCompletion {
     unsigned reply_bytes;
     bool ready;
     bool native_wait, dispatched, future_wait, rpc_call, memory_query, clock_query, blit,
-        surface_wait;
+        surface_wait, native_share_open;
     union {
         uint64_t memory_values[4];
         uint8_t clock_reply[32];
@@ -965,6 +966,11 @@ typedef struct AsbGpuSystemPreparation {
     int fd;
 } AsbGpuSystemPreparation;
 
+typedef struct AsbGpuNativeAllocation {
+    uint64_t object, client, bytes;
+    uint32_t process, device;
+} AsbGpuNativeAllocation;
+
 typedef struct AsbGpuControl {
     unsigned adapter;
     AsbGpuHost *host;
@@ -978,6 +984,9 @@ typedef struct AsbGpuControl {
     AsbGpuRpcCompletion *pending, *pending_tail;
     GHashTable *queues;
     GHashTable *rpc_clients;
+    GHashTable *native_allocations;
+    GQueue native_share_events;
+    uint64_t native_share_serial;
     bool rpc_retire_pending;
     AsbGpuDeferredSignal *signals, *signal_tail;
     uint64_t wait_ticket, release_serial, release_ack, memory_serial, blit_serial, clock_serial;
@@ -1345,6 +1354,10 @@ static bool gpu_control_send(AsbGpuControl *c, const AsbGpuControlMessage *messa
 static bool gpu_control_send_payload(AsbGpuControl *c, const AsbGpuControlMessage *message,
                                      GBytes *payload, int fd);
 static void gpu_system_heap_release_pin(AsbGpuSurfaceBacking *backing);
+static bool gpu_surface_native(const AsbGpuSurfaceBacking *backing);
+static void gpu_native_share_event(AsbGpuControl *c, uint32_t type, uint64_t client,
+                                   uint64_t object, uint64_t value);
+static bool gpu_native_allocation_description(const AsbStandardSurface *surface, const AsbGpuControl *c);
 static bool gpu_surface_system_memory(const AsbGpuSurfaceBacking *backing);
 
 #ifdef CONFIG_DARWIN
@@ -1836,7 +1849,7 @@ static void gpu_rpc_retire_stale_clients(AsbGpuControl *c)
         }
         if (c->rpc_features & ASB_GPU_CONTROL_FEATURE_CLIENT_EXIT) {
             for (AsbGpuRpcCompletion *p = c->pending; p; p = p->next) {
-                bool client_request = p->rpc_call;
+                bool client_request = p->rpc_call || p->native_share_open;
 #ifdef ASB_EXTERNAL_HEAPS
                 client_request |= p->external_heap;
 #endif
@@ -1859,8 +1872,41 @@ static void gpu_rpc_retire_stale_clients(AsbGpuControl *c)
                 continue;
             }
         }
+        GHashTableIter allocations;
+        gpointer entry;
+        g_hash_table_iter_init(&allocations, c->native_allocations);
+        while (g_hash_table_iter_next(&allocations, NULL, &entry)) {
+            AsbGpuNativeAllocation *allocation = entry;
+            if (allocation->client == old->client) {
+                gpu_native_share_event(c, ASB_GPU_CONTROL_NATIVE_SHARE_CLOSED,
+                    allocation->client, allocation->object, 0);
+                g_hash_table_iter_remove(&allocations);
+            }
+        }
         g_hash_table_iter_remove(&iter);
     }
+}
+
+static void gpu_native_share_event(AsbGpuControl *c, uint32_t type, uint64_t client,
+                                   uint64_t object, uint64_t value)
+{
+    if (!c || c->connection < 0 || !c->epoch ||
+        !(c->rpc_features & ASB_GPU_CONTROL_FEATURE_NATIVE_ALLOCATION)) {
+        return;
+    }
+    AsbGpuControlMessage *m = g_new0(AsbGpuControlMessage, 1);
+    *m = (AsbGpuControlMessage){
+        .magic = cpu_to_le64(ASB_GPU_CONTROL_MAGIC),
+        .version = cpu_to_le32(ASB_GPU_CONTROL_VERSION),
+        .type = cpu_to_le32(type),
+        .epoch = cpu_to_le64(c->epoch),
+        .client = cpu_to_le64(client),
+        .object = cpu_to_le64(object),
+        .value = cpu_to_le64(value),
+    };
+    g_queue_push_tail(&c->native_share_events, m);
+    aio_set_fd_handler(c->host->ctx, c->connection, gpu_control_read, gpu_control_write,
+                       NULL, NULL, c);
 }
 
 static void gpu_control_flush_one(AsbGpuControl *c)
@@ -1869,6 +1915,12 @@ static void gpu_control_flush_one(AsbGpuControl *c)
         return;
     }
     AsbGpuHost *host = c->host;
+    while (!g_queue_is_empty(&c->native_share_events)) {
+        if (!gpu_control_send(c, g_queue_peek_head(&c->native_share_events))) {
+            return;
+        }
+        g_free(g_queue_pop_head(&c->native_share_events));
+    }
     gpu_future_flush(c);
     if (c->rpc_retire_pending) {
         gpu_rpc_retire_stale_clients(c);
@@ -1888,7 +1940,7 @@ static void gpu_control_flush_one(AsbGpuControl *c)
                 }
             }
         }
-        bool independent = p->memory_query || p->clock_query;
+        bool independent = p->memory_query || p->clock_query || p->native_share_open;
 #ifdef ASB_EXTERNAL_HEAPS
         independent |= p->external_heap;
 #endif
@@ -1952,7 +2004,8 @@ static void gpu_control_flush_one(AsbGpuControl *c)
                 count <= ASB_GPU_CONTROL_MAX_PENDING - c->output_count) {
                 for (unsigned i = 0; i < count; i++) {
                     AsbGpuControlMessage m = p->message;
-                    uint32_t type = p->blit ? ASB_GPU_CONTROL_BLIT
+                    uint32_t type = p->native_share_open ? ASB_GPU_CONTROL_NATIVE_SHARE_OPEN
+                                    : p->blit ? ASB_GPU_CONTROL_BLIT
                                     : p->memory_query ? ASB_GPU_CONTROL_QUERY_MEMORY
                                     : p->clock_query ? ASB_GPU_CONTROL_QUERY_CLOCK
                                     : p->future_wait ? ASB_GPU_CONTROL_FUTURE_WAIT
@@ -2051,6 +2104,11 @@ static void gpu_control_flush_one(AsbGpuControl *c)
         if (p->native_wait && !p->dispatched) {
             gpu_control_wait_failed(c, le64_to_cpu(p->message.sequence));
         }
+        if (p->native_share_open && !p->message.status &&
+            (!chan || !vmbus_channel_is_open(chan))) {
+            gpu_native_share_event(c, ASB_GPU_CONTROL_NATIVE_SHARE_DROP_VIEW,
+                le64_to_cpu(p->message.client), le64_to_cpu(p->message.object), 0);
+        }
         if (p->request) {
             vmbus_free_req(p->request);
         }
@@ -2134,7 +2192,7 @@ static void gpu_control_cancel_channel_one(AsbGpuControl *c, VMBusChannel *chan)
             link = &p->next;
             continue;
         }
-        if (p->blit && p->dispatched && !p->ready) {
+        if ((p->blit || p->native_share_open) && p->dispatched && !p->ready) {
             vmbus_free_req(p->request);
             p->request = NULL;
             link = &p->next;
@@ -2142,6 +2200,10 @@ static void gpu_control_cancel_channel_one(AsbGpuControl *c, VMBusChannel *chan)
         }
         if (p->native_wait && !p->dispatched) {
             gpu_control_wait_failed(c, le64_to_cpu(p->message.sequence));
+        }
+        if (p->native_share_open && p->ready && !p->message.status) {
+            gpu_native_share_event(c, ASB_GPU_CONTROL_NATIVE_SHARE_DROP_VIEW,
+                le64_to_cpu(p->message.client), le64_to_cpu(p->message.object), 0);
         }
         *link = p->next;
         c->pending_count--;
@@ -2203,6 +2265,9 @@ static void gpu_control_disconnect(AsbGpuControl *c)
         c->host->budget_change_pending = false;
     }
     g_hash_table_remove_all(c->rpc_clients);
+    g_hash_table_remove_all(c->native_allocations);
+    g_queue_clear_full(&c->native_share_events, g_free);
+    c->native_share_serial = 0;
     c->rpc_retire_pending = false;
     /* No accepted old-epoch request can consume these tickets after worker
      * loss. Refund only unpublished admissions; live allocation lifetimes
@@ -2414,7 +2479,8 @@ static void gpu_control_write(void *opaque)
     gpu_control_release_ack(c);
     if (c->connection >= 0) {
         aio_set_fd_handler(c->host->ctx, c->connection, gpu_control_read,
-                           c->output_count ? gpu_control_write : NULL, NULL, NULL, c);
+                           (c->output_count || !g_queue_is_empty(&c->native_share_events)) ?
+                               gpu_control_write : NULL, NULL, NULL, c);
     }
 }
 
@@ -2470,10 +2536,12 @@ static void gpu_control_read(void *opaque)
 #ifdef CONFIG_DARWIN
         uid_t peer_uid;
         gid_t peer_gid;
-        if (le32_to_cpu(m.type) == ASB_GPU_CONTROL_HELLO && !c->epoch &&
-            gpu_system_memory_capable() && !getpeereid(c->connection, &peer_uid, &peer_gid) &&
-            peer_uid == geteuid()) {
-            allowed_features |= ASB_GPU_CONTROL_FEATURE_SYSTEM_MEMORY;
+        if (le32_to_cpu(m.type) == ASB_GPU_CONTROL_HELLO && !c->epoch && geteuid() &&
+            !getpeereid(c->connection, &peer_uid, &peer_gid) && peer_uid == geteuid()) {
+            allowed_features |= ASB_GPU_CONTROL_FEATURE_NATIVE_ALLOCATION;
+            if (gpu_system_memory_capable()) {
+                allowed_features |= ASB_GPU_CONTROL_FEATURE_SYSTEM_MEMORY;
+            }
         }
 #endif
         if (qatomic_read(&gpu_clock_source))
@@ -2511,6 +2579,29 @@ static void gpu_control_read(void *opaque)
             return;
         }
         uint32_t type = le32_to_cpu(m.type);
+        if (type == ASB_GPU_CONTROL_NATIVE_SHARE_RESULT) {
+            if (!(c->rpc_features & ASB_GPU_CONTROL_FEATURE_NATIVE_ALLOCATION) ||
+                !m.client || !m.sequence || m.value || (!!m.status == !!m.object)) {
+                gpu_control_disconnect(c);
+                return;
+            }
+            AsbGpuRpcCompletion *p;
+            for (p = c->pending; p; p = p->next) {
+                if (p->native_share_open && p->dispatched && !p->ready &&
+                    p->message.client == m.client && p->message.sequence == m.sequence) {
+                    break;
+                }
+            }
+            if (!p) {
+                gpu_control_disconnect(c);
+                return;
+            }
+            p->message.status = m.status;
+            p->message.object = m.object;
+            p->message.sequence = 0;
+            p->ready = true;
+            continue;
+        }
 #ifdef ASB_EXTERNAL_HEAPS
         if (type == ASB_GPU_CONTROL_EXTERNAL_HEAP_RESULT) {
             if (!gpu_external_heap_result(c, &m)) {
@@ -2719,8 +2810,10 @@ static void gpu_control_read(void *opaque)
             gpu_control_flush(c->host);
             continue;
         }
-        if (type != ASB_GPU_CONTROL_COMPLETE || m.object ||
-            (m.value && (!m.status || le64_to_cpu(m.value) != ASB_GPU_RPC_NOT_ACCEPTED))) {
+        bool native_receipt = m.object && !m.status &&
+            (c->rpc_features & ASB_GPU_CONTROL_FEATURE_NATIVE_ALLOCATION);
+        if (type != ASB_GPU_CONTROL_COMPLETE || (!native_receipt && m.object) ||
+            (!native_receipt && m.value && (!m.status || le64_to_cpu(m.value) != ASB_GPU_RPC_NOT_ACCEPTED))) {
             gpu_control_disconnect(c);
             return;
         }
@@ -2729,6 +2822,47 @@ static void gpu_control_read(void *opaque)
             if (!p->native_wait && !p->clock_query && p->message.epoch == m.epoch &&
                 p->message.client == m.client &&
                 p->message.sequence == m.sequence && !p->ready) {
+                if (native_receipt) {
+                    uint64_t client = le64_to_cpu(m.client);
+                    uint64_t object = le64_to_cpu(m.object);
+                    AsbGpuRpcClient *bound = g_hash_table_lookup(c->rpc_clients, &client);
+                    if (!p->rpc_call) {
+                        gpu_control_disconnect(c);
+                        return;
+                    }
+                    AsbGpuNativeAllocation *allocation =
+                        g_hash_table_lookup(c->native_allocations, &object);
+                    if (!bound || bound->process != p->rpc_process) {
+                        if (m.value) {
+                            gpu_native_share_event(c, ASB_GPU_CONTROL_NATIVE_SHARE_CLOSED, client, object, 0);
+                        }
+                        m.object = m.value = 0;
+                    } else if (m.value) {
+                        if (allocation) {
+                            gpu_control_disconnect(c);
+                            return;
+                        }
+                        allocation = g_try_new0(AsbGpuNativeAllocation, 1);
+                        if (allocation) {
+                            allocation->object = object;
+                            allocation->client = client;
+                            allocation->process = bound->process;
+                            allocation->device = bound->device;
+                            allocation->bytes = le64_to_cpu(m.value);
+                            g_hash_table_insert(c->native_allocations, &allocation->object, allocation);
+                        } else {
+                            gpu_native_share_event(c, ASB_GPU_CONTROL_NATIVE_SHARE_CLOSED, client, object, 0);
+                        }
+                    } else if (allocation) {
+                        if (allocation->client != client || allocation->process != bound->process) {
+                            gpu_control_disconnect(c);
+                            return;
+                        }
+                        gpu_native_share_event(c, ASB_GPU_CONTROL_NATIVE_SHARE_CLOSED, client, object, 0);
+                        g_hash_table_remove(c->native_allocations, &object);
+                    }
+                    m.object = m.value = 0;
+                }
                 p->message = m;
                 if (m.value && !p->rpc_call) {
                     gpu_control_disconnect(c);
@@ -2741,6 +2875,10 @@ static void gpu_control_read(void *opaque)
         if (!p) {
             /* A channel may close while its already-dispatched work finishes.
              * No request remains to complete in that case. */
+            if (native_receipt && m.value) {
+                gpu_native_share_event(c, ASB_GPU_CONTROL_NATIVE_SHARE_CLOSED,
+                    le64_to_cpu(m.client), le64_to_cpu(m.object), 0);
+            }
             continue;
         }
         gpu_control_flush(c->host);
@@ -2818,6 +2956,7 @@ static bool gpu_control_realize(AsbGpuHost *host, const char *surface_path, unsi
     c->path = g_steal_pointer(&path);
     c->queues = g_hash_table_new_full(g_int64_hash, g_int64_equal, NULL, g_free);
     c->rpc_clients = g_hash_table_new_full(g_int64_hash, g_int64_equal, NULL, g_free);
+    c->native_allocations = g_hash_table_new_full(g_int64_hash, g_int64_equal, NULL, g_free);
     host->controls[adapter] = c;
     return true;
 }
@@ -2839,6 +2978,11 @@ static void gpu_control_start(void *opaque)
 {
     AsbGpuPv *s = opaque;
     AsbSurfacePoolHeader *header = (void *)s->host->surface_ram;
+#ifdef CONFIG_DARWIN
+    if (geteuid()) {
+        qatomic_or(&header->features, cpu_to_le32(ASB_SURFACE_POOL_FEATURE_NATIVE_ALLOCATION));
+    }
+#endif
     if (gpu_system_memory_capable()) {
         qatomic_or(&header->features, cpu_to_le32(ASB_SURFACE_POOL_FEATURE_SYSTEM_MEMORY));
     }
@@ -2877,6 +3021,7 @@ static void gpu_control_unrealize_one(AsbGpuHost *host, unsigned adapter)
     g_free(c->path);
     g_hash_table_unref(c->queues);
     g_hash_table_unref(c->rpc_clients);
+    g_hash_table_unref(c->native_allocations);
     g_free(c);
     host->controls[adapter] = NULL;
 }
@@ -3041,7 +3186,8 @@ static int gpu_control_escape(AsbGpuPv *s, VMBusChanReq *req)
                 a->process == process && a->backing && owner && owner->process_id &&
                 owner->process_id <= UINT32_MAX && a->backing->published &&
                 le32_to_cpu(a->backing->surface.kind) == ASB_SURFACE_KIND_BUFFER &&
-                !(le32_to_cpu(a->backing->surface.flags) & ASB_SURFACE_EXTERNAL_HEAP) &&
+                !(le32_to_cpu(a->backing->surface.flags) &
+                  (ASB_SURFACE_EXTERNAL_HEAP | ASB_SURFACE_NATIVE_ALLOCATION)) &&
                 le64_to_cpu(a->backing->surface.resource_key) == key && a->backing->slot == slot &&
                 asb_gpu_rpc_range_valid(le64_to_cpu(a->backing->surface.bytes), range >> 32,
                                         (uint32_t)range)) {
@@ -3056,6 +3202,31 @@ static int gpu_control_escape(AsbGpuPv *s, VMBusChanReq *req)
         } else if (!m.object && !m.value && current && !admission && type == ASB_GPU_CONTROL_KICK &&
                    m.sequence) {
             p->ready = false;
+        } else if (m.object && !m.value && current && admission && !m.sequence &&
+                   type == ASB_GPU_CONTROL_NATIVE_SHARE_OPEN &&
+                   (c->rpc_features & ASB_GPU_CONTROL_FEATURE_NATIVE_ALLOCATION)) {
+            p->message.status = cpu_to_le32(0x80070057);
+            uint64_t handle = le64_to_cpu(m.object);
+            AsbGpuRpcClient *bound = g_hash_table_lookup(c->rpc_clients, &client);
+            AsbGpuAllocation *a = handle <= UINT32_MAX ?
+                g_hash_table_lookup(s->host->allocations, GUINT_TO_POINTER(handle)) : NULL;
+            AsbGpuDevice *runtime = a ? g_hash_table_lookup(s->host->devices, GUINT_TO_POINTER(a->device)) : NULL;
+            if (bound && bound->device == device && bound->process == process && runtime &&
+                runtime->process == process && runtime->adapter == c->adapter &&
+                a->process == process && !a->released && a->backing &&
+                a->backing->owner_adapter == c->adapter && a->backing->published &&
+                a->backing->shared_handle && gpu_surface_native(a->backing) &&
+                le32_to_cpu(a->backing->surface.kind) == ASB_SURFACE_KIND_NATIVE_HEAP &&
+                gpu_native_allocation_description(&p->admission_surface, c) &&
+                !memcmp(&p->admission_surface, &a->backing->surface, sizeof(AsbStandardSurface)) &&
+                c->native_share_serial != UINT64_MAX) {
+                p->native_share_open = true;
+                p->message.sequence = cpu_to_le64(++c->native_share_serial);
+                p->message.object = a->backing->surface.resource_key;
+                p->surfaces[0] = a->backing;
+                p->surfaces[0]->refs++;
+                p->ready = false;
+            }
         } else if (!m.object && !m.value && current && admission && !m.sequence &&
                    (type == ASB_GPU_CONTROL_RESERVE_SURFACE ||
                     type == ASB_GPU_CONTROL_CANCEL_SURFACE)) {
@@ -3708,9 +3879,14 @@ static void gpu_system_heap_release_pin(AsbGpuSurfaceBacking *backing)
     }
 }
 
+static bool gpu_surface_native(const AsbGpuSurfaceBacking *backing)
+{
+    return (le32_to_cpu(backing->surface.flags) & ASB_SURFACE_NATIVE_ALLOCATION) != 0;
+}
+
 static bool gpu_surface_gpa(const AsbGpuSurfaceBacking *backing, uint64_t *gpa)
 {
-    if (gpu_surface_system_memory(backing)) {
+    if (gpu_surface_system_memory(backing) || gpu_surface_native(backing)) {
         return false;
     }
     if (gpu_surface_external(backing)) {
@@ -3775,6 +3951,20 @@ static void gpu_surface_backing_unref(gpointer opaque)
         return;
     }
     AsbGpuHost *host = backing->host;
+    if (gpu_surface_native(backing)) {
+        if (backing->published) {
+            if (backing->shared_handle) {
+                g_hash_table_remove(host->shared_surfaces, GUINT_TO_POINTER(backing->shared_handle));
+            }
+            AsbGpuControl *c = host->controls[backing->owner_adapter];
+            if (c && c->epoch == le64_to_cpu(backing->surface.epoch)) {
+                gpu_native_share_event(c, ASB_GPU_CONTROL_NATIVE_SHARE_CLOSED,
+                    backing->native_client, le64_to_cpu(backing->surface.resource_key), 0);
+            }
+        }
+        gpu_surface_backing_destroy(backing);
+        return;
+    }
     bool had_entry = backing->published;
 #ifdef ASB_EXTERNAL_HEAPS
     had_entry |= backing->lease_initialized;
@@ -3944,7 +4134,8 @@ static AsbGpuAllocation *gpu_surface_reserve_storage(AsbGpuHost *host,
         host->next_allocation_handle == UINT32_MAX || host->next_resource_handle == UINT32_MAX) {
         return NULL;
     }
-    if (g_hash_table_size(host->allocations) + g_hash_table_size(host->surface_reservations) >=
+    if (g_hash_table_size(host->allocations) - g_hash_table_size(host->native_resources) +
+        g_hash_table_size(host->surface_reservations) >=
         4096) {
         GHashTableIter iter;
         gpointer value;
@@ -3955,7 +4146,8 @@ static AsbGpuAllocation *gpu_surface_reserve_storage(AsbGpuHost *host,
                 break;
             }
         }
-        if (g_hash_table_size(host->allocations) + g_hash_table_size(host->surface_reservations) >=
+        if (g_hash_table_size(host->allocations) - g_hash_table_size(host->native_resources) +
+            g_hash_table_size(host->surface_reservations) >=
             4096) {
             return NULL;
         }
@@ -3998,9 +4190,44 @@ static AsbGpuAllocation *gpu_surface_reserve_storage(AsbGpuHost *host,
     return a;
 }
 
+static bool gpu_native_allocation_description(const AsbStandardSurface *surface, const AsbGpuControl *c)
+{
+    AsbNativeHeapDescription desc;
+    memcpy(&desc, surface, sizeof(desc));
+    uint64_t logical = le64_to_cpu(desc.logical_bytes);
+    uint32_t alignment = le32_to_cpu(desc.alignment);
+    return c && (c->rpc_features & ASB_GPU_CONTROL_FEATURE_NATIVE_ALLOCATION) &&
+           le64_to_cpu(surface->magic) == ASB_STANDARD_SURFACE_MAGIC &&
+           le32_to_cpu(surface->version) == ASB_STANDARD_SURFACE_VERSION &&
+           le32_to_cpu(surface->kind) == ASB_SURFACE_KIND_NATIVE_HEAP &&
+           le32_to_cpu(surface->flags) == ASB_SURFACE_NATIVE_ALLOCATION &&
+           le64_to_cpu(surface->resource_key) && le64_to_cpu(surface->bytes) &&
+           le64_to_cpu(surface->epoch) == c->epoch && !surface->slot &&
+           logical <= le64_to_cpu(surface->bytes) && (logical || !desc.resource_flags) &&
+           (!alignment || !(alignment & (alignment - 1)));
+}
+
 static uint32_t gpu_surface_admit(AsbGpuHost *host, uint32_t process, uint32_t device, unsigned adapter,
                                   uint32_t type, AsbStandardSurface *surface)
 {
+    if (le32_to_cpu(surface->flags) & ASB_SURFACE_NATIVE_ALLOCATION) {
+        AsbGpuControl *c = host->controls[adapter];
+        if (type != ASB_GPU_CONTROL_CANCEL_SURFACE || !gpu_native_allocation_description(surface, c)) {
+            return 0x80070057;
+        }
+        uint64_t object = le64_to_cpu(surface->resource_key);
+        AsbGpuNativeAllocation *allocation = g_hash_table_lookup(c->native_allocations, &object);
+        if (allocation) {
+            if (allocation->process != process || allocation->device != device ||
+                allocation->bytes != le64_to_cpu(surface->bytes)) {
+                return 0x80070057;
+            }
+            gpu_native_share_event(c, ASB_GPU_CONTROL_NATIVE_SHARE_CLOSED,
+                allocation->client, allocation->object, 0);
+            g_hash_table_remove(c->native_allocations, &object);
+        }
+        return 0;
+    }
     if (!host->surface_ram) {
         return 0x887a0005; /* DXGI_ERROR_DEVICE_REMOVED */
     }
@@ -4331,6 +4558,9 @@ static void gpu_surface_clear(AsbGpuHost *host, uint32_t process, uint32_t devic
     while (g_hash_table_iter_next(&iter, NULL, &value)) {
         AsbGpuAllocation *a = value;
         if ((!process || a->process == process) && (!device || a->device == device)) {
+            if (a->backing && gpu_surface_native(a->backing)) {
+                g_hash_table_remove(host->native_resources, GUINT_TO_POINTER(a->resource));
+            }
             gpu_surface_release(host, a);
             g_hash_table_iter_remove(&iter);
         }
@@ -4347,6 +4577,12 @@ static void gpu_surface_clear(AsbGpuHost *host, uint32_t process, uint32_t devic
 static AsbGpuAllocation *gpu_surface_lookup(AsbGpuHost *host, uint32_t process, uint32_t device,
                                             uint32_t resource, uint32_t handle)
 {
+    AsbGpuAllocation *direct = resource
+        ? g_hash_table_lookup(host->native_resources, GUINT_TO_POINTER(resource))
+        : g_hash_table_lookup(host->allocations, GUINT_TO_POINTER(handle));
+    if (direct || !resource) {
+        return direct && direct->process == process && direct->device == device ? direct : NULL;
+    }
     GHashTableIter iter;
     gpointer value;
     g_hash_table_iter_init(&iter, host->allocations);
@@ -4404,8 +4640,47 @@ static unsigned gpu_surface_create(AsbGpuPv *s, VMBusChanReq *req, const uint8_t
         *status = STATUS_NOT_SUPPORTED;
         return 0;
     }
+    bool native = (le32_to_cpu(description.flags) & ASB_SURFACE_NATIVE_ALLOCATION) != 0;
     AsbGpuAllocation *a;
-    if (le32_to_cpu(description.flags) & ASB_SURFACE_RESERVED) {
+    if (native) {
+        if (!gpu_native_allocation_description(&description, control) ||
+            !(flags & 1u) || (flags & (0x20u | write_watch)) ||
+            ((flags & 0x40u) && !(flags & 2u)) ||
+            host->next_allocation_handle == UINT32_MAX || host->next_resource_handle == UINT32_MAX) {
+            *status = STATUS_NOT_SUPPORTED;
+            return 0;
+        }
+        uint64_t object = le64_to_cpu(description.resource_key);
+        AsbGpuNativeAllocation *registered =
+            g_hash_table_lookup(control->native_allocations, &object);
+        AsbGpuRpcClient *bound = registered ?
+            g_hash_table_lookup(control->rpc_clients, &registered->client) : NULL;
+        AsbGpuDevice *transport = registered ?
+            g_hash_table_lookup(host->devices, GUINT_TO_POINTER(registered->device)) : NULL;
+        if (!registered || registered->process != process || !bound ||
+            bound->process != process || bound->device != registered->device || !transport ||
+            transport->process != process || transport->adapter != owner->adapter ||
+            registered->bytes != le64_to_cpu(description.bytes)) {
+            return 0;
+        }
+        a = g_try_new0(AsbGpuAllocation, 1);
+        AsbGpuSurfaceBacking *native_backing = g_try_new0(AsbGpuSurfaceBacking, 1);
+        if (!a || !native_backing) {
+            g_free(a);
+            g_free(native_backing);
+            *status = STATUS_NO_MEMORY;
+            return 0;
+        }
+        native_backing->host = host;
+        native_backing->owner_process = process;
+        native_backing->owner_adapter = owner->adapter;
+        native_backing->refs = 1;
+        native_backing->surface = description;
+        native_backing->native_client = registered->client;
+        a->handle = host->next_allocation_handle++;
+        a->resource = host->next_resource_handle++;
+        a->backing = native_backing;
+    } else if (le32_to_cpu(description.flags) & ASB_SURFACE_RESERVED) {
         uint64_t key = le64_to_cpu(description.resource_key);
         a = key <= UINT32_MAX
                 ? g_hash_table_lookup(host->surface_reservations, GUINT_TO_POINTER(key))
@@ -4461,7 +4736,7 @@ static unsigned gpu_surface_create(AsbGpuPv *s, VMBusChanReq *req, const uint8_t
     backing->surface.flags = cpu_to_le32((le32_to_cpu(description.flags) & ~ASB_SURFACE_RESERVED) |
                                          (flags & 0x20 ? ASB_SURFACE_EXISTING_SYSMEM : 0) |
                                          (flags & write_watch ? ASB_SURFACE_WRITE_WATCH : 0));
-    if (!gpu_surface_external(backing) && !gpu_surface_system_memory(backing)) {
+    if (!gpu_surface_external(backing) && !gpu_surface_system_memory(backing) && !native) {
         bool measure_zero = trace_event_get_state(TRACE_ASB_GPUPV_ALLOCATION_ZERO);
         int64_t zero_start = measure_zero ? qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : 0;
         memset(host->surface_ram + backing->offset, 0, le64_to_cpu(description.bytes));
@@ -4483,14 +4758,14 @@ static unsigned gpu_surface_create(AsbGpuPv *s, VMBusChanReq *req, const uint8_t
              (ldl_le_p(data + 64) & 1u) |
                  ((le32_to_cpu(description.kind) == ASB_SURFACE_KIND_BUFFER ||
                           le32_to_cpu(description.kind) == ASB_SURFACE_KIND_STAGING) &&
-                     !(le32_to_cpu(description.flags) & ASB_SURFACE_CPU_WRITE_COMBINE)
+                     !native && !(le32_to_cpu(description.flags) & ASB_SURFACE_CPU_WRITE_COMBINE)
                       ? (1u << 19)
                       : 0));
     stq_le_p(response + 32, le64_to_cpu(description.bytes));
     stq_le_p(response + 40, a->handle); /* opaque allocation cookie */
-    stl_le_p(response + 48, le32_to_cpu(description.width));
-    stl_le_p(response + 52, le32_to_cpu(description.height));
-    stl_le_p(response + 56, le32_to_cpu(description.kind) == ASB_SURFACE_KIND_BUFFER ? 0
+    stl_le_p(response + 48, native ? 0 : le32_to_cpu(description.width));
+    stl_le_p(response + 52, native ? 0 : le32_to_cpu(description.height));
+    stl_le_p(response + 56, native || le32_to_cpu(description.kind) == ASB_SURFACE_KIND_BUFFER ? 0
                             : le32_to_cpu(description.format) == 87                  ? 21
                             : le32_to_cpu(description.format) == 88                  ? 22
                             : le32_to_cpu(description.format) == 49                  ? 91
@@ -4509,7 +4784,23 @@ static unsigned gpu_surface_create(AsbGpuPv *s, VMBusChanReq *req, const uint8_t
 static void gpu_surface_commit(AsbGpuHost *host, AsbGpuAllocation *a)
 {
     AsbGpuSurfaceBacking *backing = a->backing;
-    if (!backing->published) {
+    if (gpu_surface_native(backing)) {
+        if (!backing->published) {
+            AsbGpuControl *c = host->controls[backing->owner_adapter];
+            uint64_t object = le64_to_cpu(backing->surface.resource_key);
+            if (c) {
+                g_hash_table_remove(c->native_allocations, &object);
+            }
+            backing->published = true;
+            if (backing->shared_handle) {
+                g_hash_table_insert(host->shared_surfaces, GUINT_TO_POINTER(backing->shared_handle), backing);
+                gpu_native_share_event(host->controls[backing->owner_adapter],
+                    ASB_GPU_CONTROL_NATIVE_SHARE_PUBLISHED, backing->native_client,
+                    le64_to_cpu(backing->surface.resource_key), le64_to_cpu(backing->surface.bytes));
+            }
+        }
+        g_hash_table_insert(host->native_resources, GUINT_TO_POINTER(a->resource), a);
+    } else if (!backing->published) {
         AsbSurfacePoolEntry *entry = gpu_surface_entry(host, backing->slot);
         if (gpu_surface_external(backing)) {
             __atomic_store_n(&entry->surface.flags, backing->surface.flags, __ATOMIC_RELEASE);
@@ -4607,12 +4898,16 @@ static unsigned gpu_surface_open(AsbGpuPv *s, VMBusChanReq *req, const uint8_t *
         data[28] ? host->nt_surface_shares : host->shared_surfaces, GUINT_TO_POINTER(shared));
     if (!owner || owner->process != process || data[28] > 1 || !backing ||
         ldl_le_p(data + 36) != 1 || ldl_le_p(data + 40) != sizeof(AsbStandardSurface) ||
-        (backing->flags & 0x20)) {
+        (backing->flags & 0x20) ||
+        (gpu_surface_native(backing) && (owner->adapter != backing->owner_adapter ||
+         !host->controls[owner->adapter] || host->controls[owner->adapter]->epoch !=
+             le64_to_cpu(backing->surface.epoch)))) {
         goto done;
     }
     if (host->next_allocation_handle == UINT32_MAX || host->next_resource_handle == UINT32_MAX ||
-        g_hash_table_size(host->allocations) + g_hash_table_size(host->surface_reservations) >=
-            4096) {
+        (!gpu_surface_native(backing) &&
+         g_hash_table_size(host->allocations) - g_hash_table_size(host->native_resources) +
+             g_hash_table_size(host->surface_reservations) >= 4096)) {
         *status = STATUS_NO_MEMORY;
         goto done;
     }
@@ -4724,7 +5019,7 @@ static int gpu_control_surface(AsbGpuPv *s, VMBusChanReq *req)
             }
         }
         if ((source->backing->surface.flags | destination->backing->surface.flags) &
-            cpu_to_le32(ASB_SURFACE_EXISTING_SYSMEM)) {
+            cpu_to_le32(ASB_SURFACE_EXISTING_SYSMEM | ASB_SURFACE_NATIVE_ALLOCATION)) {
             status = STATUS_NOT_SUPPORTED;
             goto complete;
         }
@@ -4866,11 +5161,15 @@ static void gpu_surface_destroy_commit(AsbGpuHost *host, const uint8_t *data)
     uint32_t resource = ldl_le_p(data + 28);
     AsbGpuAllocation *a = gpu_surface_lookup(host, ldl_le_p(data + 8), ldl_le_p(data + 24),
                                              resource, resource ? 0 : ldl_le_p(data + 40));
+    bool native = a && a->backing && gpu_surface_native(a->backing);
+    if (native) {
+        g_hash_table_remove(host->native_resources, GUINT_TO_POINTER(a->resource));
+    }
     gpu_surface_release(host, a);
     /* Native Windows may close the resource, then send a separate allocation
      * close while unwinding a CDD device. Retain a small owned tombstone until
      * that close or device teardown, without retaining pixel storage. */
-    if (a && !resource) {
+    if (a && (!resource || native)) {
         g_hash_table_remove(host->allocations, GUINT_TO_POINTER(a->handle));
     }
 }
@@ -7275,6 +7574,7 @@ static void gpu_finalize(Object *obj)
         g_hash_table_unref(s->host->nt_surface_shares);
         g_hash_table_unref(s->host->surface_reservations);
         g_hash_table_unref(s->host->allocations);
+        g_hash_table_unref(s->host->native_resources);
         for (unsigned i = 0; i < ASB_SURFACE_POOL_SLOTS; i++) {
             AsbGpuSurfaceBacking *backing = s->host->retired_surfaces[i];
             if (backing) {
@@ -7411,6 +7711,7 @@ void asb_gpupv_create(VMBus *bus, Object *parent)
         g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, gpu_surface_allocation_free);
     host->surface_reservations =
         g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, gpu_surface_allocation_free);
+    host->native_resources = g_hash_table_new(g_direct_hash, g_direct_equal);
     host->shared_surfaces = g_hash_table_new(g_direct_hash, g_direct_equal);
     host->nt_surface_shares =
         g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, gpu_surface_backing_unref);
