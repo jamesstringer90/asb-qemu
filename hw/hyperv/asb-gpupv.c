@@ -75,6 +75,7 @@
 #define DXG_QUERY_CLOCK_CALIBRATION 62
 #define DXG_GET_REGISTRY_KEYS 63
 #define DXG_CREATE_PROCESS 1000
+#define DXG_PROCESS_DWM_FLAG (1u << 1)
 #define DXG_DESTROY_PROCESS 1001
 #define DXG_DESTROY_SYNC_OBJECT 1003
 #define DXG_SET_IO_SPACE 1010
@@ -150,6 +151,7 @@ typedef struct AsbGpuProcess {
     uint8_t flags;
     AsbGpuClockMapping clock[2];
     uint64_t memory_reservation[2][2];
+    uint64_t local_native_usage[2];
 } AsbGpuProcess;
 
 typedef struct AsbGpuDevice {
@@ -987,7 +989,7 @@ typedef struct AsbGpuControl {
     GHashTable *native_allocations;
     GQueue native_share_events;
     uint64_t native_share_serial;
-    bool rpc_retire_pending;
+    bool rpc_retire_pending, process_exit_pending;
     AsbGpuDeferredSignal *signals, *signal_tail;
     uint64_t wait_ticket, release_serial, release_ack, memory_serial, blit_serial, clock_serial;
     AsbGpuFutureWait *future_waits;
@@ -1035,6 +1037,30 @@ static uint64_t gpu_surface_process_usage(const AsbGpuHost *host,
         }
     }
     return usage;
+}
+
+static uint64_t gpu_composition_available(const AsbGpuControl *c,
+                                          const AsbGpuProcess *requester,
+                                          uint64_t available)
+{
+    GHashTableIter iter;
+    gpointer opaque;
+    if (requester && (requester->flags & DXG_PROCESS_DWM_FLAG)) {
+        return available;
+    }
+    g_hash_table_iter_init(&iter, c->host->processes);
+    while (available && g_hash_table_iter_next(&iter, NULL, &opaque)) {
+        const AsbGpuProcess *owner = opaque;
+        if (!owner->published || !(owner->flags & DXG_PROCESS_DWM_FLAG)) {
+            continue;
+        }
+        for (unsigned adapter = 0; adapter < ARRAY_SIZE(owner->local_native_usage); adapter++) {
+            available -= MIN(available, owner->local_native_usage[adapter]);
+            uint64_t shared = gpu_surface_process_usage(c->host, owner->handle, adapter, false);
+            available -= MIN(available, shared);
+        }
+    }
+    return available;
 }
 
 #ifdef ASB_EXTERNAL_HEAPS
@@ -1915,6 +1941,18 @@ static void gpu_control_flush_one(AsbGpuControl *c)
         return;
     }
     AsbGpuHost *host = c->host;
+    if (c->process_exit_pending) {
+        AsbGpuControlMessage message = {
+            .magic = cpu_to_le64(ASB_GPU_CONTROL_MAGIC),
+            .version = cpu_to_le32(ASB_GPU_CONTROL_VERSION),
+            .type = cpu_to_le32(ASB_GPU_CONTROL_PROCESS_EXIT),
+            .epoch = cpu_to_le64(c->epoch),
+        };
+        if (!gpu_control_send(c, &message)) {
+            return;
+        }
+        c->process_exit_pending = false;
+    }
     while (!g_queue_is_empty(&c->native_share_events)) {
         if (!gpu_control_send(c, g_queue_peek_head(&c->native_share_events))) {
             return;
@@ -2260,6 +2298,13 @@ static void gpu_control_disconnect(AsbGpuControl *c)
     }
     c->epoch = c->rpc_features = 0;
     c->local_memory_budget = 0;
+    GHashTableIter processes;
+    gpointer process_value;
+    g_hash_table_iter_init(&processes, c->host->processes);
+    while (g_hash_table_iter_next(&processes, NULL, &process_value)) {
+        AsbGpuProcess *process = process_value;
+        process->local_native_usage[c->adapter] = 0;
+    }
     AsbGpuControl *other = c->host->controls[1 - c->adapter];
     if (!other || !other->epoch) {
         c->host->budget_change_pending = false;
@@ -2269,6 +2314,7 @@ static void gpu_control_disconnect(AsbGpuControl *c)
     g_queue_clear_full(&c->native_share_events, g_free);
     c->native_share_serial = 0;
     c->rpc_retire_pending = false;
+    c->process_exit_pending = false;
     /* No accepted old-epoch request can consume these tickets after worker
      * loss. Refund only unpublished admissions; live allocation lifetimes
      * continue to follow their ordinary KMT/NT-object references. */
@@ -2479,7 +2525,8 @@ static void gpu_control_write(void *opaque)
     gpu_control_release_ack(c);
     if (c->connection >= 0) {
         aio_set_fd_handler(c->host->ctx, c->connection, gpu_control_read,
-                           (c->output_count || !g_queue_is_empty(&c->native_share_events)) ?
+                           (c->output_count || c->process_exit_pending ||
+                            !g_queue_is_empty(&c->native_share_events)) ?
                                gpu_control_write : NULL, NULL, NULL, c);
     }
 }
@@ -2743,6 +2790,9 @@ static void gpu_control_read(void *opaque)
                                 c->local_memory_budget = budget;
                             }
                             if (accounting) {
+                                if (process && process->published) {
+                                    process->local_native_usage[c->adapter] = usage;
+                                }
                                 uint64_t shared = gpu_surface_process_usage(c->host, handle, c->adapter, false);
                                 usage += MIN(shared, UINT64_MAX - usage);
                             }
@@ -2750,6 +2800,13 @@ static void gpu_control_read(void *opaque)
                         if (gpu_memory_reservations_supported(c) && process && process->published) {
                             p->memory_values[2] = cpu_to_le64(process->memory_reservation[c->adapter][segment]);
                             p->memory_values[3] = cpu_to_le64(gpu_reservation_available(c, process, segment, budget));
+                        }
+                        if (!segment && accounting && c->host->budget) {
+                            uint64_t committed = __atomic_load_n(&c->host->budget->page->committed,
+                                                                 __ATOMIC_ACQUIRE);
+                            uint64_t available = budget - MIN(budget, committed);
+                            available = gpu_composition_available(c, process, available);
+                            budget = MIN(budget, usage + MIN(available, UINT64_MAX - usage));
                         }
                     }
                     p->memory_values[0] = cpu_to_le64(budget);
@@ -6996,15 +7053,7 @@ static void gpu_notify(VMBusChannel *chan)
                     if (!c || !c->epoch) {
                         continue;
                     }
-                    AsbGpuControlMessage m = {
-                        .magic = cpu_to_le64(ASB_GPU_CONTROL_MAGIC),
-                        .version = cpu_to_le32(ASB_GPU_CONTROL_VERSION),
-                        .type = cpu_to_le32(ASB_GPU_CONTROL_PROCESS_EXIT),
-                        .epoch = cpu_to_le64(c->epoch),
-                    };
-                    if (!gpu_control_send(c, &m)) {
-                        gpu_control_disconnect(c);
-                    }
+                    c->process_exit_pending = true;
                 }
                 trace_asb_gpupv_process_destroy(handle);
             } else if (command == DXG_CREATE_DEVICE && pending_device) {
