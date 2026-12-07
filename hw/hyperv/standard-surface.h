@@ -138,6 +138,45 @@ typedef struct AsbGpuProcessSlot {
     uint32_t flags, reserved;
     uint64_t padding;
 } AsbGpuProcessSlot;
+static inline int asb_surface_pool_layout(uint32_t slots, uint32_t *process_offset,
+                                         uint32_t *data_offset)
+{
+    uint64_t process = (sizeof(AsbSurfacePoolHeader) +
+        (uint64_t)slots * sizeof(AsbSurfacePoolEntry) + 4095) & ~UINT64_C(4095);
+    uint64_t data = (process + ASB_PROCESS_POOL_SLOTS * sizeof(AsbGpuProcessSlot) +
+        65535) & ~UINT64_C(65535);
+    if (!slots || data > UINT32_MAX)
+        return 0;
+    if (process_offset)
+        *process_offset = (uint32_t)process;
+    if (data_offset)
+        *data_offset = (uint32_t)data;
+    return 1;
+}
+static inline int asb_surface_pool_capacity(uint64_t dedicated, uint64_t system,
+                                           uint32_t *slots, uint32_t *data_offset)
+{
+    if (!dedicated || ((dedicated | system) & UINT64_C(65535)) ||
+        system > UINT64_MAX - dedicated)
+        return 0;
+    uint64_t count = (dedicated + system) / 65536;
+    if (count > UINT32_MAX || !asb_surface_pool_layout((uint32_t)count, 0, data_offset))
+        return 0;
+    *slots = (uint32_t)count;
+    return 1;
+}
+static inline int asb_surface_pool_header_layout(const AsbSurfacePoolHeader *header,
+                                                uint32_t *data_offset)
+{
+    uint32_t process, data;
+    if (!asb_surface_pool_layout(header->slots, &process, &data) ||
+        header->process_offset != process || header->process_slots != ASB_PROCESS_POOL_SLOTS ||
+        header->bytes < (uint64_t)data + 65536 || (header->bytes & UINT64_C(65535)))
+        return 0;
+    if (data_offset)
+        *data_offset = data;
+    return 1;
+}
 #ifdef __cplusplus
 static_assert(sizeof(AsbStandardSurface) == 64, "standard surface ABI");
 static_assert(sizeof(AsbNativeHeapDescription)==sizeof(AsbStandardSurface), "native heap ABI");
