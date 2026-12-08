@@ -1287,6 +1287,13 @@ build_dsdt(GArray *table_data, BIOSLinker *linker, VirtMachineState *vms)
                 ASB_GPUPV_MMIO_BASE,
                 ASB_GPUPV_MMIO_BASE + ASB_GPUPV_MMIO_SIZE - 1,
                 0, ASB_GPUPV_MMIO_SIZE));
+            if (vms->asb_gpupv_vpci) {
+                aml_append(mmio, aml_qword_memory(AML_POS_DECODE, AML_MIN_FIXED,
+                    AML_MAX_FIXED, AML_NON_CACHEABLE, AML_READ_WRITE, 0,
+                    ASB_GPUPV_VPCI_MMIO_BASE,
+                    ASB_GPUPV_VPCI_MMIO_BASE + ASB_GPUPV_VPCI_MMIO_SIZE - 1,
+                    0, ASB_GPUPV_VPCI_MMIO_SIZE));
+            }
             aml_append(parent, aml_name_decl("_CRS", mmio));
         }
         aml_append(dev, aml_name_decl("STA", aml_int(0xf)));

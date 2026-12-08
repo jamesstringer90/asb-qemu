@@ -176,6 +176,7 @@ struct VirtMachineState {
     bool asb_hyperv_hal_probe;
     bool asb_hyperv_native_hal_probe;
     bool asb_gpupv_channels;
+    bool asb_gpupv_vpci;
     void (*asb_synic_init)(struct VirtMachineState *vms);
     uint64_t asb_hyperv_info_page_register;
     uint64_t asb_hyperv_guest_id;

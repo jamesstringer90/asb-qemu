@@ -2597,9 +2597,15 @@ static void virt_set_memmap(VirtMachineState *vms, int pa_bits)
         error_report("maxmem/slots too huge");
         exit(EXIT_FAILURE);
     }
+    if (vms->asb_gpupv_vpci && !vms->asb_gpupv_channels) {
+        error_report("GPU-PV virtual PCI requires GPU-PV host channels");
+        exit(EXIT_FAILURE);
+    }
     if (vms->asb_gpupv_channels &&
         (memtop > ASB_GPUPV_MMIO_BASE ||
-         ASB_GPUPV_MMIO_BASE + ASB_GPUPV_MMIO_SIZE > BIT_ULL(pa_bits))) {
+         (vms->asb_gpupv_vpci ?
+          ASB_GPUPV_VPCI_MMIO_BASE + ASB_GPUPV_VPCI_MMIO_SIZE :
+          ASB_GPUPV_MMIO_BASE + ASB_GPUPV_MMIO_SIZE) > BIT_ULL(pa_bits))) {
         error_report("GPU-PV MMIO aperture cannot fit in the guest physical address space");
         exit(EXIT_FAILURE);
     }
@@ -3652,6 +3658,16 @@ static void virt_set_asb_gpupv_channels(Object *obj, bool value, Error **errp)
     VIRT_MACHINE(obj)->asb_gpupv_channels = value;
 }
 
+static bool virt_get_asb_gpupv_vpci(Object *obj, Error **errp)
+{
+    return VIRT_MACHINE(obj)->asb_gpupv_vpci;
+}
+
+static void virt_set_asb_gpupv_vpci(Object *obj, bool value, Error **errp)
+{
+    VIRT_MACHINE(obj)->asb_gpupv_vpci = value;
+}
+
 static void virt_set_asb_hyperv_synic_probe(Object *obj, bool value, Error **errp)
 {
     VIRT_MACHINE(obj)->asb_hyperv_synic_probe = value;
@@ -4499,6 +4515,9 @@ static void virt_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_bool(oc, "x-asb-gpupv-channels",
                                   virt_get_asb_gpupv_channels,
                                   virt_set_asb_gpupv_channels);
+    object_class_property_add_bool(oc, "x-asb-gpupv-vpci",
+                                  virt_get_asb_gpupv_vpci,
+                                  virt_set_asb_gpupv_vpci);
     object_class_property_set_description(oc, "x-asb-vmbus-probe",
         "Expose a diagnostic ACPI VMBus node (no SynIC implementation)");
     object_class_property_set_description(oc, "x-oem-id",

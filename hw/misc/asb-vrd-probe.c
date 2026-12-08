@@ -49,18 +49,12 @@ static void asb_vrd_realize(PCIDevice *dev, Error **errp)
 {
     AsbVrdProbe *s = ASB_VRD_PROBE(dev);
     /* Fixed lab channel instance. First 8 bytes also form the adapter LUID. */
-    QemuUUID channel;
-    qemu_uuid_parse(s->secondary ? ASB_GPUPV_TEST_ADAPTER_INSTANCE : ASB_GPUPV_ADAPTER_INSTANCE, &channel);
-    channel = qemu_uuid_bswap(channel); /* PCI and VMBus use the same LE GUID. */
-    memcpy(dev->config + 0xc0, channel.data, sizeof(channel.data));
-    pci_set_long(dev->config + 0xd0, s->protocol_version);
-    memcpy(dev->config + 0xd4, channel.data, 8);
-    pci_set_long(dev->config + 0xdc, 0); /* No direct guest-memory mapping. */
+    asb_gpupv_pci_channel_init(dev->config, s->secondary, s->protocol_version);
     memset(dev->wmask + 0xd0, 0xff, 4); /* Interface version negotiation. */
 }
 
 static const Property asb_vrd_properties[] = {
-    DEFINE_PROP_UINT32("protocol-version", AsbVrdProbe, protocol_version, 40),
+    DEFINE_PROP_UINT32("protocol-version", AsbVrdProbe, protocol_version, ASB_GPUPV_INTERFACE_VERSION),
     DEFINE_PROP_BOOL("secondary", AsbVrdProbe, secondary, false),
 };
 
@@ -71,8 +65,8 @@ static void asb_vrd_class_init(ObjectClass *klass, const void *data)
     pc->realize = asb_vrd_realize;
     pc->config_read = asb_vrd_read;
     pc->config_write = asb_vrd_write;
-    pc->vendor_id = 0x1414;
-    pc->device_id = 0x008e;
+    pc->vendor_id = ASB_VRD_VENDOR_ID;
+    pc->device_id = ASB_VRD_DEVICE_ID;
     pc->class_id = PCI_CLASS_DISPLAY_OTHER;
     pc->revision = 1;
     dc->desc = "AppSandbox GPU-PV PCI discovery probe (no rendering)";

@@ -476,6 +476,7 @@ void asb_synic_init(VirtMachineState *vms)
             error_report("GPU-PV host channels require the native HAL lab profile");
             exit(EXIT_FAILURE);
         }
-        asb_gpupv_create(VMBUS_BRIDGE(bridge)->bus, OBJECT(vms));
+        asb_gpupv_create(VMBUS_BRIDGE(bridge)->bus, OBJECT(vms),
+                         vms->asb_gpupv_vpci);
     }
 }

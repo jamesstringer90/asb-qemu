@@ -79,7 +79,7 @@
 #define DXG_DESTROY_PROCESS 1001
 #define DXG_DESTROY_SYNC_OBJECT 1003
 #define DXG_SET_IO_SPACE 1010
-#define DXG_INTERFACE_VERSION 40
+#define DXG_INTERFACE_VERSION ASB_GPUPV_INTERFACE_VERSION
 #define ASB_ADAPTER_HANDLE UINT32_C(0x40000041)
 #define ASB_RESPONSE_MAX (16 * 1024)
 #define ASB_HOST_LUID UINT64_C(0x0000004153420001)
@@ -7737,8 +7737,8 @@ static void gpu_instance_init(Object *obj)
 }
 
 static const Property gpu_properties[] = {
-    DEFINE_PROP_UINT32("x-physical-vendor-id", AsbGpuPv, physical_vendor, 0x1414),
-    DEFINE_PROP_UINT32("x-physical-device-id", AsbGpuPv, physical_device, 0x008e),
+    DEFINE_PROP_UINT32("x-physical-vendor-id", AsbGpuPv, physical_vendor, ASB_VRD_VENDOR_ID),
+    DEFINE_PROP_UINT32("x-physical-device-id", AsbGpuPv, physical_device, ASB_VRD_DEVICE_ID),
     DEFINE_PROP_UINT32("x-physical-subvendor-id", AsbGpuPv, physical_subvendor, 0x1af4),
     DEFINE_PROP_UINT32("x-physical-subsystem-id", AsbGpuPv, physical_subsystem, 0x1100),
     DEFINE_PROP_UINT32("x-physical-revision-id", AsbGpuPv, physical_revision, 1),
@@ -7784,7 +7784,7 @@ static void gpu_class_init(ObjectClass *klass, const void *data)
                                            : "AppSandbox GPU-PV adapter host channel";
 }
 
-void asb_gpupv_create(VMBus *bus, Object *parent)
+void asb_gpupv_create(VMBus *bus, Object *parent, bool vpci)
 {
     DeviceState *global = qdev_new(TYPE_ASB_GPUPV_GLOBAL);
     DeviceState *adapter = qdev_new(TYPE_ASB_GPUPV_ADAPTER);
@@ -7841,6 +7841,12 @@ void asb_gpupv_create(VMBus *bus, Object *parent)
     object_ref(OBJECT(global));
     qdev_realize_and_unref(global, BUS(bus), &error_fatal);
     qdev_realize_and_unref(adapter, BUS(bus), &error_fatal);
+    if (vpci) {
+        AsbGpuPv *s = ASB_GPUPV(adapter);
+        asb_gpupv_vpci_create(bus, parent, false, s->physical_vendor,
+                             s->physical_device, s->physical_subvendor,
+                             s->physical_subsystem, s->physical_revision);
+    }
     if (ASB_GPUPV(global)->secondary_umd_path) {
         DeviceState *secondary = qdev_new(TYPE_ASB_GPUPV_TEST_ADAPTER);
         ASB_GPUPV(secondary)->host = host;
@@ -7851,7 +7857,23 @@ void asb_gpupv_create(VMBus *bus, Object *parent)
         object_property_set_str(OBJECT(secondary), "x-umd-file",
                                 ASB_GPUPV(global)->secondary_umd_path, &error_fatal);
         object_property_set_bool(OBJECT(secondary), "x-driver-package", true, &error_fatal);
+        if (vpci) {
+            AsbGpuPv *primary = ASB_GPUPV(adapter);
+            AsbGpuPv *s = ASB_GPUPV(secondary);
+            s->physical_vendor = primary->physical_vendor;
+            s->physical_device = primary->physical_device;
+            s->physical_subvendor = primary->physical_subvendor;
+            s->physical_subsystem = primary->physical_subsystem;
+            s->physical_revision = primary->physical_revision;
+            s->physical_bus = primary->physical_bus;
+        }
         qdev_realize_and_unref(secondary, BUS(bus), &error_fatal);
+        if (vpci) {
+            AsbGpuPv *s = ASB_GPUPV(secondary);
+            asb_gpupv_vpci_create(bus, parent, true, s->physical_vendor,
+                                 s->physical_device, s->physical_subvendor,
+                                 s->physical_subsystem, s->physical_revision);
+        }
     }
 }
 
