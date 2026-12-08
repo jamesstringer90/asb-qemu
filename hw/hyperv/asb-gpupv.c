@@ -308,6 +308,8 @@ struct AsbGpuPv {
     uint64_t io_space_length;
     uint32_t shared_page_gpadl;
     bool driver_package_enabled;
+    uint32_t physical_vendor, physical_device, physical_subvendor,
+             physical_subsystem, physical_revision, physical_bus;
     char *umd_path;
     char *secondary_umd_path;
     uint64_t umd_version;
@@ -6513,13 +6515,12 @@ static unsigned gpu_response(AsbGpuPv *s, VMBusChanReq *req, uint8_t response[AS
             if (ldl_le_p(data + *offset + 32) != 0) {
                 *status = STATUS_INVALID_PARAMETER;
             } else {
-                /* Match the virtual PCI front end, not the host GPU's PCI ID. */
-                stl_le_p(response + 8, 0x1414);
-                stl_le_p(response + 12, 0x008e);
-                stl_le_p(response + 16, 0x1af4);
-                stl_le_p(response + 20, 0x1100);
-                stl_le_p(response + 24, 1);
-                stl_le_p(response + 28, 5); /* INTERFACE_TYPE PCIBus. */
+                stl_le_p(response + 8, s->physical_vendor);
+                stl_le_p(response + 12, s->physical_device);
+                stl_le_p(response + 16, s->physical_subvendor);
+                stl_le_p(response + 20, s->physical_subsystem);
+                stl_le_p(response + 24, s->physical_revision);
+                stl_le_p(response + 28, s->physical_bus);
                 *status = 0;
             }
         } else if (qatomic_read(&s->driver_package_enabled) && query == 3 && bytes == 24) {
@@ -7736,6 +7737,12 @@ static void gpu_instance_init(Object *obj)
 }
 
 static const Property gpu_properties[] = {
+    DEFINE_PROP_UINT32("x-physical-vendor-id", AsbGpuPv, physical_vendor, 0x1414),
+    DEFINE_PROP_UINT32("x-physical-device-id", AsbGpuPv, physical_device, 0x008e),
+    DEFINE_PROP_UINT32("x-physical-subvendor-id", AsbGpuPv, physical_subvendor, 0x1af4),
+    DEFINE_PROP_UINT32("x-physical-subsystem-id", AsbGpuPv, physical_subsystem, 0x1100),
+    DEFINE_PROP_UINT32("x-physical-revision-id", AsbGpuPv, physical_revision, 1),
+    DEFINE_PROP_UINT32("x-physical-bus-type", AsbGpuPv, physical_bus, 5),
     DEFINE_PROP_STRING("x-surface-file", AsbGpuPv, surface_path),
     DEFINE_PROP_STRING("x-umd-file", AsbGpuPv, umd_path),
     DEFINE_PROP_STRING("x-secondary-umd-file", AsbGpuPv, secondary_umd_path),
