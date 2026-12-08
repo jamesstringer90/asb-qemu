@@ -6896,7 +6896,6 @@ static void gpu_notify(VMBusChannel *chan)
             }
         }
         if (!status && req->need_comp && length == sizeof(uint32_t) &&
-            ASB_GPUPV_GET_CLASS(s)->secondary &&
             ((command == DXG_WAIT_SYNC_OBJECT_CPU && pending_wait) ||
              (command == DXG_SIGNAL_SYNC_OBJECT && !pending_signal &&
               !ldl_le_p((uint8_t *)req->msg + offset + 32))) &&
