@@ -3407,7 +3407,7 @@ static bool gpu_control_gpu_wait(AsbGpuPv *s, VMBusChanReq *req)
         AsbGpuDeferredSignal *producer = NULL;
         for (AsbGpuDeferredSignal *p = c->signals; p && !producer; p = p->next) {
             for (unsigned j = 0; j < p->count; j++) {
-                if (p->fences[j].backing == fence->backing && p->fences[j].value >= value) {
+                if (p->fences[j].backing == fence->backing && p->fences[j].value == value) {
                     producer = p;
                     break;
                 }
