@@ -172,6 +172,8 @@ static void vpci_reset(VMBusDevice *dev)
     memset(s->config, 0, sizeof(s->config));
     stw_le_p(s->config + PCI_VENDOR_ID, s->vendor);
     stw_le_p(s->config + PCI_DEVICE_ID, s->device);
+    stw_le_p(s->config + PCI_STATUS, PCI_STATUS_CAP_LIST);
+    s->config[PCI_CAPABILITY_LIST] = 0x40;
     s->config[PCI_REVISION_ID] = s->revision;
     stw_le_p(s->config + PCI_CLASS_DEVICE, PCI_CLASS_DISPLAY_3D);
     stw_le_p(s->config + PCI_SUBSYSTEM_VENDOR_ID, s->subvendor);
