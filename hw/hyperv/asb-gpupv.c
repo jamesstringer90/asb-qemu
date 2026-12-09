@@ -6363,7 +6363,8 @@ static unsigned gpu_response(AsbGpuPv *s, VMBusChanReq *req, uint8_t response[AS
     if (*command == DXG_CHANGE_VIDEO_MEMORY_RESERVATION) {
         AsbGpuControl *c = gpu_adapter_control(s);
         *status = STATUS_INVALID_PARAMETER;
-        if (ASB_GPUPV_GET_CLASS(s)->global || !s->host || !s->adapter_opens ||
+        if (req->pkt_type != VMBUS_PACKET_DATA_INBAND ||
+            ASB_GPUPV_GET_CLASS(s)->global || !s->host || !s->adapter_opens ||
             !qatomic_read(&s->driver_package_enabled) || !req->need_comp ||
             req->msglen - *offset != 56) {
             goto status_only;
@@ -6371,11 +6372,12 @@ static unsigned gpu_response(AsbGpuPv *s, VMBusChanReq *req, uint8_t response[AS
         const uint8_t *args = data + *offset;
         uint32_t handle = ldl_le_p(args + 8);
         uint64_t target = ldq_le_p(args + 24);
+        uint32_t adapter = ldl_le_p(args + 32);
         unsigned segment = ldl_le_p(args + 36);
         uint64_t reservation = ldq_le_p(args + 40);
         AsbGpuProcess *process = g_hash_table_lookup(s->host->processes, GUINT_TO_POINTER(handle));
         if (!process || !process->published || (target && target != handle) ||
-            ldl_le_p(args + 32) != gpu_adapter_handle(s) || segment > 1 || ldl_le_p(args + 48)) {
+            (adapter && adapter != gpu_adapter_handle(s)) || segment > 1 || ldl_le_p(args + 48)) {
             goto status_only;
         }
         *status = STATUS_NOT_SUPPORTED;
