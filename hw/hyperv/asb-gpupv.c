@@ -32,10 +32,6 @@
 #include "system/system.h"
 #endif
 
-/* Independent split worker reports a genuine native queue failure. */
-#define ASB_SPLIT_CONTROL_QUEUE_FAILED 31u
-#define ASB_SPLIT_FEATURE_QUEUE_FAILURE (UINT64_C(1) << 34)
-
 #define TYPE_ASB_GPUPV "asb-gpupv"
 #define TYPE_ASB_GPUPV_GLOBAL "asb-gpupv-global"
 #define TYPE_ASB_GPUPV_ADAPTER "asb-gpupv-adapter"
@@ -326,7 +322,6 @@ struct AsbGpuPv {
     uint64_t surface_bytes;
     uint64_t dedicated_bytes;
     uint32_t surface_slots;
-    bool dedicated_limit;
 };
 
 struct AsbGpuPvClass {
@@ -1333,8 +1328,8 @@ static bool gpu_control_queue_message(AsbGpuControl *c, const AsbGpuControlMessa
         return true;
     }
     AsbGpuNativeQueue *q = g_hash_table_lookup(c->queues, &id);
-    if (type == ASB_SPLIT_CONTROL_QUEUE_FAILED) {
-        if (!(c->rpc_features & ASB_SPLIT_FEATURE_QUEUE_FAILURE) || !q || m->object || m->value ||
+    if (type == ASB_GPU_CONTROL_QUEUE_FAILED) {
+        if (!q || m->object || m->value ||
             le32_to_cpu(m->status) != ASB_GPU_CONTROL_DEVICE_REMOVED || value != q->completed) {
             return false;
         }
@@ -1355,7 +1350,7 @@ static bool gpu_control_queue_message(AsbGpuControl *c, const AsbGpuControlMessa
         q->completed = value;
     } else if (type == ASB_GPU_CONTROL_QUEUE_RELEASE && value == q->submitted &&
                (q->completed == q->submitted ||
-                (q->failed && (c->rpc_features & ASB_SPLIT_FEATURE_QUEUE_FAILURE))) &&
+                q->failed) &&
                c->release_serial != UINT64_MAX &&
                le64_to_cpu(m->object) == c->release_serial + 1) {
         c->release_serial++;
@@ -1456,9 +1451,7 @@ static uint64_t gpu_system_memory_budget(const AsbGpuControl *c)
 static bool gpu_memory_reservations_supported(const AsbGpuControl *c)
 {
     return c && c->epoch && c->host->budget &&
-           (c->rpc_features & ASB_GPU_CONTROL_FEATURE_SYSTEM_MEMORY) &&
-           (c->rpc_features & ASB_GPU_CONTROL_FEATURE_DEDICATED_LIMIT) &&
-           (c->rpc_features & ASB_GPU_CONTROL_FEATURE_MEMORY_INFO);
+           (c->rpc_features & ASB_GPU_CONTROL_FEATURE_SYSTEM_MEMORY);
 }
 
 static uint64_t gpu_reservation_capacity(const AsbGpuControl *c, unsigned segment)
@@ -1699,7 +1692,7 @@ static void gpu_control_fail_queue(AsbGpuControl *c, uint64_t queue)
         if (context->adapter == c->adapter && q && q->failed) {
             bool newly_failed = !context->native_failed;
             context->native_failed = true;
-            if (newly_failed && (c->rpc_features & ASB_SPLIT_FEATURE_QUEUE_FAILURE)) {
+            if (newly_failed && c->epoch) {
                 /* D3D12 device removal makes its existing monitored fences
                  * return UINT64_MAX. A signal may race after the native
                  * error, so only failing already-deferred signals leaves
@@ -1772,7 +1765,7 @@ static void gpu_future_flush(AsbGpuControl *c)
     /* A dependency failure can affect another native queue. Inform the
      * negotiated split worker so it drops unissued logical work without
      * advancing the actual native completion timeline. */
-    if (c->rpc_features & ASB_SPLIT_FEATURE_QUEUE_FAILURE) {
+    if (c->epoch) {
         GHashTableIter failed_iter;
         gpointer opaque;
         g_hash_table_iter_init(&failed_iter, c->queues);
@@ -1784,7 +1777,7 @@ static void gpu_future_flush(AsbGpuControl *c)
             AsbGpuControlMessage failed = {
                 .magic = cpu_to_le64(ASB_GPU_CONTROL_MAGIC),
                 .version = cpu_to_le32(ASB_GPU_CONTROL_VERSION),
-                .type = cpu_to_le32(ASB_SPLIT_CONTROL_QUEUE_FAILED),
+                .type = cpu_to_le32(ASB_GPU_CONTROL_QUEUE_FAILED),
                 .epoch = cpu_to_le64(c->epoch),
                 .client = cpu_to_le64(q->id),
                 .sequence = cpu_to_le64(q->completed),
@@ -1800,7 +1793,7 @@ static void gpu_future_flush(AsbGpuControl *c)
         AsbGpuQueueDependency *dep = *dep_link;
         AsbGpuNativeQueue *q = g_hash_table_lookup(c->queues, &dep->consumer);
         if (!q || q->completed >= dep->marker ||
-            (q->failed && (c->rpc_features & ASB_SPLIT_FEATURE_QUEUE_FAILURE))) {
+            q->failed) {
             *dep_link = dep->next;
             c->wait_dependency_count--;
             g_free(dep);
@@ -1833,7 +1826,7 @@ static void gpu_future_flush(AsbGpuControl *c)
         }
         AsbGpuNativeQueue *q = g_hash_table_lookup(c->queues, &w->queue);
         bool complete = w->accepted && (!w->marker || (q && q->completed >= w->marker) ||
-            ((c->rpc_features & ASB_SPLIT_FEATURE_QUEUE_FAILURE) && (!q || q->failed)));
+            (!q || q->failed));
         if (complete && w->wake_sent) {
             AsbGpuControlMessage m = {
                 .magic = cpu_to_le64(ASB_GPU_CONTROL_MAGIC),
@@ -1901,7 +1894,7 @@ static void gpu_rpc_retire_stale_clients(AsbGpuControl *c)
         if (device && device->process == old->process) {
             continue;
         }
-        if (c->rpc_features & ASB_GPU_CONTROL_FEATURE_CLIENT_EXIT) {
+        if (c->epoch) {
             for (AsbGpuRpcCompletion *p = c->pending; p; p = p->next) {
                 bool client_request = p->rpc_call || p->native_share_open;
 #ifdef ASB_EXTERNAL_HEAPS
@@ -2076,8 +2069,7 @@ static void gpu_control_flush_one(AsbGpuControl *c)
                                     : p->clock_query ? ASB_GPU_CONTROL_QUERY_CLOCK
                                     : p->future_wait ? ASB_GPU_CONTROL_FUTURE_WAIT
                                     : p->native_wait ? ASB_GPU_CONTROL_NATIVE_WAIT
-                                    : p->rpc_backing ? ASB_GPU_CONTROL_RPC_CALL
-                                                     : ASB_GPU_CONTROL_KICK;
+                                    : ASB_GPU_CONTROL_RPC_CALL;
                     m.type = cpu_to_le32(type);
                     m.status = cpu_to_le32(p->blit ? 0
                                           : p->rpc_backing ? p->rpc_pid
@@ -2092,8 +2084,7 @@ static void gpu_control_flush_one(AsbGpuControl *c)
                         m.value = p->admission_surface.bytes;
                     }
 #endif
-                    if (le32_to_cpu(m.type) == ASB_GPU_CONTROL_RPC_CALL &&
-                        (c->rpc_features & ASB_GPU_CONTROL_FEATURE_EXACT_RPC_PROCESS)) {
+                    if (le32_to_cpu(m.type) == ASB_GPU_CONTROL_RPC_CALL) {
                         m.reserved = cpu_to_le32(p->rpc_process);
                     }
                     if (p->native_wait && !p->future_wait) {
@@ -2301,10 +2292,6 @@ static void gpu_control_disconnect(AsbGpuControl *c)
     if (c->epoch && c->host->budget) {
         qatomic_and(&c->host->budget->page->ready_adapters, ~(1u << c->adapter));
     }
-    if (c->epoch && c->host->surface_ram) {
-        AsbSurfacePoolHeader *header = (void *)c->host->surface_ram;
-        qatomic_and(&header->ready_adapters, cpu_to_le32(~(1u << c->adapter)));
-    }
     if (c->connection >= 0) {
         aio_set_fd_handler(c->host->ctx, c->connection, NULL, NULL, NULL, NULL, NULL);
         close(c->connection);
@@ -2315,7 +2302,7 @@ static void gpu_control_disconnect(AsbGpuControl *c)
         asb_gpu_rendezvous_close_receive();
     }
 #endif
-    if (c->rpc_features & ASB_SPLIT_FEATURE_QUEUE_FAILURE) {
+    if (c->epoch) {
         GHashTableIter failed_queues;
         gpointer value;
         g_hash_table_iter_init(&failed_queues, c->queues);
@@ -2590,11 +2577,7 @@ static void gpu_control_read(void *opaque)
             gpu_control_disconnect(c);
             return;
         }
-        uint64_t allowed_features = UINT32_MAX | ASB_GPU_CONTROL_FEATURE_BUDGET_CHANGE |
-            ASB_GPU_CONTROL_FEATURE_BACKING_ACCOUNTING |
-            ASB_GPU_CONTROL_FEATURE_EXACT_RPC_PROCESS |
-            ASB_GPU_CONTROL_FEATURE_CLIENT_EXIT |
-            ASB_SPLIT_FEATURE_QUEUE_FAILURE;
+        uint64_t allowed_features = ASB_GPU_CONTROL_REQUIRED_FEATURES;
 #ifdef ASB_EXTERNAL_HEAPS
         socklen_t peer_size = sizeof(c->external_peer);
         if (le32_to_cpu(m.type) == ASB_GPU_CONTROL_HELLO && !c->epoch &&
@@ -2624,28 +2607,17 @@ static void gpu_control_read(void *opaque)
 #endif
         if (qatomic_read(&gpu_clock_source))
             allowed_features |= ASB_GPU_CONTROL_FEATURE_CLOCK;
-        if (c->host->budget)
-            allowed_features |= ASB_GPU_CONTROL_FEATURE_DEDICATED_LIMIT;
         const uint64_t features = le64_to_cpu(m.value);
         if (le32_to_cpu(m.type) == ASB_GPU_CONTROL_HELLO && !c->epoch && m.epoch && !m.client &&
-            !m.sequence && !m.status &&
-            (!c->host->budget ||
-             ((features & ASB_GPU_CONTROL_FEATURE_DEDICATED_LIMIT) &&
-              le64_to_cpu(m.epoch) == c->host->surface_epoch)) &&
-            ((!m.object && !m.value) || (le64_to_cpu(m.object) == ASB_GPU_RPC_MAGIC &&
-                                         (features & ASB_GPU_RPC_FEATURE) &&
-                                         !(features & ~allowed_features)))) {
+            !m.sequence && !m.status && c->host->budget &&
+            le64_to_cpu(m.epoch) == c->host->surface_epoch &&
+            le64_to_cpu(m.object) == ASB_GPU_RPC_MAGIC &&
+            (features & ASB_GPU_CONTROL_REQUIRED_FEATURES) == ASB_GPU_CONTROL_REQUIRED_FEATURES &&
+            !(features & ~allowed_features)) {
             c->epoch = le64_to_cpu(m.epoch);
-            c->rpc_features = le64_to_cpu(m.value);
-            c->local_memory_budget = c->host->budget ? c->host->budget->page->capacity : 0;
-            if (c->host->surface_ram && c->epoch == c->host->surface_epoch &&
-                (c->rpc_features & ASB_GPU_RPC_FEATURE)) {
-                AsbSurfacePoolHeader *header = (void *)c->host->surface_ram;
-                if (c->host->budget) {
-                    qatomic_or(&c->host->budget->page->ready_adapters, 1u << c->adapter);
-                }
-                qatomic_or(&header->ready_adapters, cpu_to_le32(1u << c->adapter));
-            }
+            c->rpc_features = features;
+            c->local_memory_budget = c->host->budget->page->capacity;
+            qatomic_or(&c->host->budget->page->ready_adapters, 1u << c->adapter);
 #ifdef ASB_EXTERNAL_HEAPS
             c->external_peer_seen |=
                 (c->rpc_features & ASB_GPU_CONTROL_FEATURE_EXTERNAL_HEAP) != 0;
@@ -2689,15 +2661,6 @@ static void gpu_control_read(void *opaque)
             continue;
         }
 #endif
-        if (type == ASB_GPU_CONTROL_BUDGET_CHANGE) {
-            if (!(c->rpc_features & ASB_GPU_CONTROL_FEATURE_BUDGET_CHANGE) || m.client ||
-                m.sequence || m.status || m.object || m.value) {
-                gpu_control_disconnect(c);
-                return;
-            }
-            c->host->budget_change_pending = c->host->global_channel != NULL;
-            continue;
-        }
         if (type == ASB_GPU_CONTROL_SYSTEM_HEAP_RELEASED) {
             uint64_t slot = le64_to_cpu(m.client), key = le64_to_cpu(m.sequence);
             if (!(c->rpc_features & ASB_GPU_CONTROL_FEATURE_SYSTEM_MEMORY) ||
@@ -2783,7 +2746,7 @@ static void gpu_control_read(void *opaque)
             continue;
         }
         if ((type >= ASB_GPU_CONTROL_QUEUE_CREATE && type <= ASB_GPU_CONTROL_QUEUE_RELEASE) ||
-            type == ASB_SPLIT_CONTROL_QUEUE_FAILED) {
+            type == ASB_GPU_CONTROL_QUEUE_FAILED) {
             if (!gpu_control_queue_message(c, &m)) {
                 gpu_control_disconnect(c);
                 return;
@@ -2798,11 +2761,9 @@ static void gpu_control_read(void *opaque)
                     uint64_t budget = le64_to_cpu(m.object), usage = le64_to_cpu(m.value);
                     uint64_t limit =
                         p->message.value ? 0 : c->host->surface_bytes - c->host->surface_data_offset;
-                    bool accounting = c->rpc_features & ASB_GPU_CONTROL_FEATURE_BACKING_ACCOUNTING;
                     bool shared_budget = c->host->budget && (c->rpc_features & ASB_GPU_CONTROL_FEATURE_SHARED_BUDGET);
                     if ((!m.status && (budget > limit ||
-                         (p->message.value ? usage > (shared_budget ? __atomic_load_n(&c->host->budget->page->shared_capacity, __ATOMIC_ACQUIRE) : 0) :
-                          !accounting && usage > budget))) ||
+                         (p->message.value && usage > (shared_budget ? __atomic_load_n(&c->host->budget->page->shared_capacity, __ATOMIC_ACQUIRE) : 0)))) ||
                         (m.status && (m.object || m.value))) {
                         gpu_control_disconnect(c);
                         return;
@@ -2812,7 +2773,7 @@ static void gpu_control_read(void *opaque)
                         uint32_t handle = le64_to_cpu(p->message.client);
                         AsbGpuProcess *process = g_hash_table_lookup(c->host->processes,
                             GUINT_TO_POINTER(handle));
-                        if (accounting && process && process->published) {
+                        if (process && process->published) {
                             process->native_usage[c->adapter][segment] = usage;
                         }
                         if (segment) {
@@ -2826,16 +2787,14 @@ static void gpu_control_read(void *opaque)
                                 budget = MIN(budget, c->host->budget->page->capacity);
                                 c->local_memory_budget = budget;
                             }
-                            if (accounting) {
-                                uint64_t shared = gpu_surface_process_usage(c->host, handle, c->adapter, false);
-                                usage += MIN(shared, UINT64_MAX - usage);
-                            }
+                            uint64_t shared = gpu_surface_process_usage(c->host, handle, c->adapter, false);
+                            usage += MIN(shared, UINT64_MAX - usage);
                         }
                         if (gpu_memory_reservations_supported(c) && process && process->published) {
                             p->memory_values[2] = cpu_to_le64(process->memory_reservation[c->adapter][segment]);
                             p->memory_values[3] = cpu_to_le64(gpu_reservation_available(c, process, segment, budget));
                         }
-                        if (accounting && c->host->budget && (!segment || shared_budget)) {
+                        if (c->host->budget && (!segment || shared_budget)) {
                             AsbGpuBudgetPage *page = c->host->budget->page;
                             uint64_t committed = __atomic_load_n(segment ? &page->shared_committed : &page->committed,
                                                                  __ATOMIC_ACQUIRE);
@@ -3297,9 +3256,6 @@ static int gpu_control_escape(AsbGpuPv *s, VMBusChanReq *req)
                 p->rpc_process = owner->handle;
                 p->ready = false;
             }
-        } else if (!m.object && !m.value && current && !admission && type == ASB_GPU_CONTROL_KICK &&
-                   m.sequence) {
-            p->ready = false;
         } else if (!m.object && !m.value && current && admission && !m.sequence &&
                    type == ASB_GPU_CONTROL_NATIVE_SHARE_OPEN &&
                    (c->rpc_features & ASB_GPU_CONTROL_FEATURE_NATIVE_ALLOCATION)) {
@@ -3570,7 +3526,7 @@ static int gpu_control_memory_query(AsbGpuPv *s, VMBusChanReq *req)
     bool valid =
         req->pkt_type == VMBUS_PACKET_DATA_INBAND && req->need_comp &&
         !ASB_GPUPV_GET_CLASS(s)->global && s->adapter_opens && qatomic_read(&s->driver_package_enabled) && c &&
-        c->connection >= 0 && c->epoch && (c->rpc_features & ASB_GPU_CONTROL_FEATURE_MEMORY_INFO) &&
+        c->connection >= 0 && c->epoch &&
         process && process->published && process->process_id &&
         ldl_le_p(data + offset + 24) == gpu_adapter_handle(s) && ldl_le_p(data + offset + 28) <= 1 &&
         !ldl_le_p(data + offset + 32) && c->memory_serial != UINT64_MAX;
@@ -4100,7 +4056,7 @@ static void gpu_surface_backing_unref(gpointer opaque)
             g_hash_table_insert(host->retired_surfaces, key, backing);
             for (unsigned i = 0; i < 2; i++) {
                 AsbGpuControl *c = host->controls[i];
-                if (c && c->connection >= 0 && (c->rpc_features & ASB_GPU_CONTROL_FEATURE_BLIT)) {
+                if (c && c->connection >= 0 && c->epoch) {
                     g_hash_table_add(c->surface_closures, key);
                     aio_set_fd_handler(c->host->ctx, c->connection, gpu_control_read,
                                        gpu_control_write, NULL, NULL, c);
@@ -5101,7 +5057,7 @@ static int gpu_control_surface(AsbGpuPv *s, VMBusChanReq *req)
         a->backing->refs++;
     } else {
         candidate.blit = true;
-        if (!(c->rpc_features & ASB_GPU_CONTROL_FEATURE_BLIT) || !c->epoch ||
+        if (!c->epoch ||
             c->connection < 0) {
             status = STATUS_NOT_SUPPORTED;
             goto complete;
@@ -7502,7 +7458,7 @@ static bool gpu_umd_version(AsbGpuPv *s, Error **errp)
 static bool gpu_surface_open_backing(AsbGpuPv *s, Error **errp)
 {
     AsbGpuHost *host = s->host;
-    uint64_t size = s->surface_bytes + (s->dedicated_limit ? ASB_GPU_BUDGET_PAGE_SIZE : 0);
+    uint64_t size = s->surface_bytes + ASB_GPU_BUDGET_PAGE_SIZE;
     int prepared = qemu_create(s->surface_path, O_RDWR | O_NOFOLLOW | O_NONBLOCK,
                                0644, errp);
     if (prepared < 0) {
@@ -7538,9 +7494,6 @@ static bool gpu_surface_open_backing(AsbGpuPv *s, Error **errp)
         error_setg(errp, "GPU surface backing changed while mapping it");
         object_unparent(OBJECT(&s->surface_memory));
         return false;
-    }
-    if (!s->dedicated_limit) {
-        return true;
     }
     AsbGpuBudgetPage *page = mmap(NULL, ASB_GPU_BUDGET_PAGE_SIZE,
                                   PROT_READ | PROT_WRITE, MAP_SHARED, fd,
@@ -7584,7 +7537,7 @@ static void gpu_realize(VMBusDevice *dev, Error **errp)
         error_setg(errp, "GPU surface pool must be 64-KiB aligned and fit the GPU aperture");
         return;
     }
-    if (s->dedicated_bytes && (!s->dedicated_limit || (s->dedicated_bytes & 65535) ||
+    if (s->dedicated_bytes && ((s->dedicated_bytes & 65535) ||
                               s->dedicated_bytes > s->surface_bytes - s->host->surface_data_offset)) {
         error_setg(errp, "Dedicated GPU memory must be 64-KiB aligned and fit the surface pool");
         return;
@@ -7637,13 +7590,13 @@ static void gpu_realize(VMBusDevice *dev, Error **errp)
                     ASB_SURFACE_POOL_FEATURE_NATIVE_LEASES |
                     ASB_SURFACE_POOL_FEATURE_BGRX_PRIMARY | ASB_SURFACE_POOL_FEATURE_RG_SHARED |
                     ASB_SURFACE_POOL_FEATURE_DYNAMIC_MEMORY_BUDGET |
-                    ASB_SURFACE_POOL_FEATURE_BUDGET_CHANGE | ASB_SURFACE_POOL_FEATURE_FP16 |
+                    ASB_SURFACE_POOL_FEATURE_FP16 |
                     ASB_SURFACE_POOL_FEATURE_RGB10A2 | ASB_SURFACE_POOL_FEATURE_ALPHA8_SHARED |
                     ASB_SURFACE_POOL_FEATURE_BACKING_ACCOUNTING |
                     ASB_SURFACE_POOL_FEATURE_EXACT_RPC_PROCESS |
                     ASB_SURFACE_POOL_FEATURE_CLIENT_EXIT |
                     ASB_SURFACE_POOL_FEATURE_WRITE_COMBINE |
-                    (s->host->budget ? ASB_SURFACE_POOL_FEATURE_DEDICATED_LIMIT : 0) |
+                    ASB_SURFACE_POOL_FEATURE_DEDICATED_LIMIT |
 #ifdef ASB_EXTERNAL_HEAPS
                     (gpu_external_capable(s->host) ? ASB_SURFACE_POOL_FEATURE_EXTERNAL_HEAP : 0) |
 #endif
@@ -7783,7 +7736,6 @@ static const Property gpu_properties[] = {
     DEFINE_PROP_STRING("x-secondary-umd-file", AsbGpuPv, secondary_umd_path),
     DEFINE_PROP_SIZE("x-surface-pool-size", AsbGpuPv, surface_bytes, ASB_SURFACE_POOL_BYTES),
     DEFINE_PROP_UINT32("x-surface-pool-slots", AsbGpuPv, surface_slots, ASB_SURFACE_POOL_SLOTS),
-    DEFINE_PROP_BOOL("x-dedicated-limit", AsbGpuPv, dedicated_limit, false),
     DEFINE_PROP_SIZE("x-dedicated-memory-size", AsbGpuPv, dedicated_bytes, 0),
 };
 
