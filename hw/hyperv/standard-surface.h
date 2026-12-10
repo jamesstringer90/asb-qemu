@@ -158,7 +158,7 @@ static inline int asb_surface_pool_layout(uint32_t slots, uint32_t *process_offs
         *data_offset = (uint32_t)data;
     return 1;
 }
-static inline uint64_t asb_gpu_shared_memory_capacity(uint64_t ram)
+static inline uint64_t asb_gpu_shared_memory_budget(uint64_t ram)
 {
     const uint64_t sixteen_gib = UINT64_C(16) << 30;
     const uint64_t beyond = ram > sixteen_gib ? ram - sixteen_gib : 0;
