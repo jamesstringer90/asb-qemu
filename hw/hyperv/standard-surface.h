@@ -42,6 +42,7 @@
 #define ASB_SURFACE_POOL_FEATURE_WRITE_COMBINE 65536u
 #define ASB_SURFACE_POOL_FEATURE_SYSTEM_MEMORY 131072u
 #define ASB_SURFACE_POOL_FEATURE_NATIVE_ALLOCATION 262144u
+#define ASB_SURFACE_POOL_FEATURE_SHARED_BUDGET 524288u
 static inline uint32_t asb_surface_format_bytes(uint32_t format)
 {
     switch (format) {
@@ -107,22 +108,26 @@ typedef struct AsbSurfacePoolHeader {
 typedef struct AsbGpuBudgetPage {
     uint64_t magic, epoch, capacity, committed;
     uint32_t ready_adapters, reserved;
+    uint64_t shared_capacity, shared_committed;
 } AsbGpuBudgetPage;
 #if defined(__ATOMIC_ACQ_REL)
-static inline int asb_gpu_budget_acquire(AsbGpuBudgetPage *page, uint64_t bytes)
+static inline int asb_gpu_budget_acquire(AsbGpuBudgetPage *page, uint64_t bytes, int shared)
 {
-    uint64_t used = __atomic_load_n(&page->committed, __ATOMIC_RELAXED);
+    uint64_t *committed = shared ? &page->shared_committed : &page->committed;
+    uint64_t capacity = shared ? __atomic_load_n(&page->shared_capacity, __ATOMIC_ACQUIRE) : page->capacity;
+    uint64_t used = __atomic_load_n(committed, __ATOMIC_RELAXED);
     do {
-        if (used > page->capacity || bytes > page->capacity - used) {
+        if (used > capacity || bytes > capacity - used) {
             return 0;
         }
-    } while (!__atomic_compare_exchange_n(&page->committed, &used, used + bytes,
+    } while (!__atomic_compare_exchange_n(committed, &used, used + bytes,
                                           1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
     return 1;
 }
-static inline void asb_gpu_budget_release(AsbGpuBudgetPage *page, uint64_t bytes)
+static inline void asb_gpu_budget_release(AsbGpuBudgetPage *page, uint64_t bytes, int shared)
 {
-    __atomic_fetch_sub(&page->committed, bytes, __ATOMIC_ACQ_REL);
+    uint64_t *committed = shared ? &page->shared_committed : &page->committed;
+    __atomic_fetch_sub(committed, bytes, __ATOMIC_ACQ_REL);
 }
 #endif
 typedef struct AsbSurfacePoolEntry {

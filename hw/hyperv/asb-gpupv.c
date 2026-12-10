@@ -185,6 +185,7 @@ typedef struct AsbGpuBudgetCharge {
     AsbGpuBudget *budget;
     uint64_t bytes;
     unsigned refs;
+    bool shared;
 } AsbGpuBudgetCharge;
 
 typedef struct AsbGpuSurfaceBacking {
@@ -1048,7 +1049,8 @@ static uint64_t gpu_surface_process_usage(const AsbGpuHost *host,
         const AsbGpuSurfaceBacking *backing = value;
         if (backing && backing->published && backing->owner_process == process &&
             backing->owner_adapter == adapter &&
-            !!(le32_to_cpu(backing->surface.flags) & ASB_SURFACE_SYSTEM_MEMORY) == system) {
+            (backing->charge ? backing->charge->shared :
+             !!(le32_to_cpu(backing->surface.flags) & ASB_SURFACE_SYSTEM_MEMORY)) == system) {
             usage += MIN(ROUND_UP(le64_to_cpu(backing->surface.bytes), 65536), UINT64_MAX - usage);
         }
     }
@@ -1430,15 +1432,26 @@ static bool gpu_system_memory_capable(void)
     return false;
 #endif
 }
-static uint64_t gpu_system_memory_budget(const AsbGpuControl *c)
+static uint64_t gpu_guest_system_memory_budget(void)
 {
-    if (!c || !c->epoch || !(c->rpc_features & ASB_GPU_CONTROL_FEATURE_SYSTEM_MEMORY) ||
-        !current_machine || !current_machine->ram) {
+    if (!current_machine || !current_machine->ram) {
         return 0;
     }
     uint64_t bytes = memory_region_size(current_machine->ram);
     uint64_t beyond = bytes > 16 * GiB ? bytes - 16 * GiB : 0;
     return MIN(bytes - bytes / 5, MAX(bytes / 2, beyond)) & ~UINT64_C(65535);
+}
+
+static uint64_t gpu_system_memory_budget(const AsbGpuControl *c)
+{
+    if (!c || !c->epoch || !(c->rpc_features & ASB_GPU_CONTROL_FEATURE_SYSTEM_MEMORY)) {
+        return 0;
+    }
+    uint64_t budget = gpu_guest_system_memory_budget();
+    if (c->host->budget && (c->rpc_features & ASB_GPU_CONTROL_FEATURE_SHARED_BUDGET)) {
+        budget = MIN(budget, __atomic_load_n(&c->host->budget->page->shared_capacity, __ATOMIC_ACQUIRE));
+    }
+    return budget;
 }
 
 static bool gpu_memory_reservations_supported(const AsbGpuControl *c)
@@ -2604,6 +2617,9 @@ static void gpu_control_read(void *opaque)
             allowed_features |= ASB_GPU_CONTROL_FEATURE_NATIVE_ALLOCATION;
             if (gpu_system_memory_capable()) {
                 allowed_features |= ASB_GPU_CONTROL_FEATURE_SYSTEM_MEMORY;
+                if (c->host->budget) {
+                    allowed_features |= ASB_GPU_CONTROL_FEATURE_SHARED_BUDGET;
+                }
             }
         }
 #endif
@@ -2784,8 +2800,10 @@ static void gpu_control_read(void *opaque)
                     uint64_t limit =
                         p->message.value ? 0 : c->host->surface_bytes - c->host->surface_data_offset;
                     bool accounting = c->rpc_features & ASB_GPU_CONTROL_FEATURE_BACKING_ACCOUNTING;
+                    bool shared_budget = c->host->budget && (c->rpc_features & ASB_GPU_CONTROL_FEATURE_SHARED_BUDGET);
                     if ((!m.status && (budget > limit ||
-                         (p->message.value ? usage != 0 : !accounting && usage > budget))) ||
+                         (p->message.value ? usage > (shared_budget ? gpu_system_memory_budget(c) : 0) :
+                          !accounting && usage > budget))) ||
                         (m.status && (m.object || m.value))) {
                         gpu_control_disconnect(c);
                         return;
@@ -2798,7 +2816,8 @@ static void gpu_control_read(void *opaque)
                         if (segment) {
                             budget = gpu_system_memory_budget(c);
                             if (budget) {
-                                usage = gpu_surface_process_usage(c->host, handle, c->adapter, true);
+                                uint64_t shared = gpu_surface_process_usage(c->host, handle, c->adapter, true);
+                                usage += MIN(shared, UINT64_MAX - usage);
                             }
                         } else {
                             if (c->host->budget) {
@@ -2817,11 +2836,14 @@ static void gpu_control_read(void *opaque)
                             p->memory_values[2] = cpu_to_le64(process->memory_reservation[c->adapter][segment]);
                             p->memory_values[3] = cpu_to_le64(gpu_reservation_available(c, process, segment, budget));
                         }
-                        if (!segment && accounting && c->host->budget) {
-                            uint64_t committed = __atomic_load_n(&c->host->budget->page->committed,
+                        if (accounting && c->host->budget && (!segment || shared_budget)) {
+                            AsbGpuBudgetPage *page = c->host->budget->page;
+                            uint64_t committed = __atomic_load_n(segment ? &page->shared_committed : &page->committed,
                                                                  __ATOMIC_ACQUIRE);
                             uint64_t available = budget - MIN(budget, committed);
-                            available = gpu_composition_available(c, process, available);
+                            if (!segment) {
+                                available = gpu_composition_available(c, process, available);
+                            }
                             budget = MIN(budget, usage + MIN(available, UINT64_MAX - usage));
                         }
                     }
@@ -3059,6 +3081,10 @@ static void gpu_control_start(void *opaque)
 #endif
     if (gpu_system_memory_capable()) {
         qatomic_or(&header->features, cpu_to_le32(ASB_SURFACE_POOL_FEATURE_SYSTEM_MEMORY));
+        if (s->host->budget) {
+            s->host->budget->page->shared_capacity = gpu_guest_system_memory_budget();
+            qatomic_or(&header->features, cpu_to_le32(ASB_SURFACE_POOL_FEATURE_SHARED_BUDGET));
+        }
     }
     if (!gpu_control_realize(s->host, s->surface_path, 0, &error_fatal) ||
         (s->secondary_umd_path && !gpu_control_realize(s->host, s->surface_path, 1, &error_fatal))) {
@@ -3824,25 +3850,28 @@ static void gpu_budget_unref(AsbGpuBudget *budget)
     }
 }
 
-static AsbGpuBudgetCharge *gpu_budget_charge(AsbGpuBudget *budget, uint64_t bytes)
+static AsbGpuBudgetCharge *gpu_budget_charge(AsbGpuBudget *budget, uint64_t bytes, bool shared, bool allow_shared)
 {
     AsbGpuBudgetCharge *charge = g_try_new(AsbGpuBudgetCharge, 1);
     if (!charge) {
         return NULL;
     }
-    if (!asb_gpu_budget_acquire(budget->page, bytes)) {
-        g_free(charge);
-        return NULL;
+    if (!asb_gpu_budget_acquire(budget->page, bytes, shared)) {
+        if (shared || !allow_shared || !asb_gpu_budget_acquire(budget->page, bytes, true)) {
+            g_free(charge);
+            return NULL;
+        }
+        shared = true;
     }
     qatomic_inc(&budget->refs);
-    *charge = (AsbGpuBudgetCharge){ .budget = budget, .bytes = bytes, .refs = 1 };
+    *charge = (AsbGpuBudgetCharge){ .budget = budget, .bytes = bytes, .refs = 1, .shared = shared };
     return charge;
 }
 
 static void gpu_budget_charge_unref(AsbGpuBudgetCharge *charge)
 {
     if (charge && qatomic_fetch_dec(&charge->refs) == 1) {
-        asb_gpu_budget_release(charge->budget->page, charge->bytes);
+        asb_gpu_budget_release(charge->budget->page, charge->bytes, charge->shared);
         gpu_budget_unref(charge->budget);
         g_free(charge);
     }
@@ -4249,8 +4278,10 @@ static AsbGpuAllocation *gpu_surface_reserve_storage(AsbGpuHost *host,
         g_free(backing);
         return NULL;
     }
-    if (host->budget && !system) {
-        backing->charge = gpu_budget_charge(host->budget, (uint64_t)blocks * 65536);
+    bool allow_shared = host->controls[adapter] &&
+                        (host->controls[adapter]->rpc_features & ASB_GPU_CONTROL_FEATURE_SHARED_BUDGET);
+    if (host->budget && (!system || allow_shared)) {
+        backing->charge = gpu_budget_charge(host->budget, (uint64_t)blocks * 65536, system, allow_shared);
         if (!backing->charge) {
             g_free(a);
             g_free(backing);
