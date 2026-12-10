@@ -324,6 +324,7 @@ struct AsbGpuPv {
     MemoryRegion surface_data;
     char *surface_path;
     uint64_t surface_bytes;
+    uint64_t dedicated_bytes;
     uint32_t surface_slots;
     bool dedicated_limit;
 };
@@ -1437,9 +1438,7 @@ static uint64_t gpu_guest_system_memory_budget(void)
     if (!current_machine || !current_machine->ram) {
         return 0;
     }
-    uint64_t bytes = memory_region_size(current_machine->ram);
-    uint64_t beyond = bytes > 16 * GiB ? bytes - 16 * GiB : 0;
-    return MIN(bytes - bytes / 5, MAX(bytes / 2, beyond)) & ~UINT64_C(65535);
+    return asb_gpu_shared_memory_capacity(memory_region_size(current_machine->ram));
 }
 
 static uint64_t gpu_system_memory_budget(const AsbGpuControl *c)
@@ -6563,7 +6562,8 @@ static unsigned gpu_response(AsbGpuPv *s, VMBusChanReq *req, uint8_t response[AS
              * additional native copies of those same surfaces. */
             memset(response + 4, 0, 24);
             if (s->host && s->host->surface_ram) {
-                stq_le_p(response + 4, s->host->surface_bytes - s->host->surface_data_offset);
+                stq_le_p(response + 4, s->host->budget ? s->host->budget->page->capacity :
+                         s->host->surface_bytes - s->host->surface_data_offset);
             }
             uint64_t shared = gpu_system_memory_budget(gpu_adapter_control(s));
             stq_le_p(response + 20, shared);
@@ -7555,7 +7555,7 @@ static bool gpu_surface_open_backing(AsbGpuPv *s, Error **errp)
     *page = (AsbGpuBudgetPage){
         .magic = ASB_GPU_BUDGET_MAGIC,
         .epoch = host->surface_epoch,
-        .capacity = s->surface_bytes - host->surface_data_offset,
+        .capacity = s->dedicated_bytes ? s->dedicated_bytes : s->surface_bytes - host->surface_data_offset,
     };
     host->budget = g_new(AsbGpuBudget, 1);
     *host->budget = (AsbGpuBudget){ .page = page, .refs = 1 };
@@ -7584,6 +7584,11 @@ static void gpu_realize(VMBusDevice *dev, Error **errp)
         s->surface_bytes % 65536 ||
         s->surface_bytes > ASB_GPUPV_MMIO_SIZE - ASB_FENCE_RAM_SIZE) {
         error_setg(errp, "GPU surface pool must be 64-KiB aligned and fit the GPU aperture");
+        return;
+    }
+    if (s->dedicated_bytes && (!s->dedicated_limit || (s->dedicated_bytes & 65535) ||
+                              s->dedicated_bytes > s->surface_bytes - s->host->surface_data_offset)) {
+        error_setg(errp, "Dedicated GPU memory must be 64-KiB aligned and fit the surface pool");
         return;
     }
     s->host->surface_blocks = g_try_new0(bool, s->surface_bytes / 65536);
@@ -7781,6 +7786,7 @@ static const Property gpu_properties[] = {
     DEFINE_PROP_SIZE("x-surface-pool-size", AsbGpuPv, surface_bytes, ASB_SURFACE_POOL_BYTES),
     DEFINE_PROP_UINT32("x-surface-pool-slots", AsbGpuPv, surface_slots, ASB_SURFACE_POOL_SLOTS),
     DEFINE_PROP_BOOL("x-dedicated-limit", AsbGpuPv, dedicated_limit, false),
+    DEFINE_PROP_SIZE("x-dedicated-memory-size", AsbGpuPv, dedicated_bytes, 0),
 };
 
 static void gpu_base_class_init(ObjectClass *klass, const void *data)
