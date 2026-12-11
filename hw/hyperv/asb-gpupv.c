@@ -225,7 +225,9 @@ typedef struct AsbGpuPresent {
     uint32_t process, device, context, flags;
     uint64_t queue, token, buffer;
     uint64_t native_queue, native_sequence, native_wait_ticket;
-    bool discarded, native_ready;
+    AsbGpuFenceBacking *fence;
+    uint64_t fence_value, signal_serial;
+    bool discarded, native_ready, fence_value_ready;
 } AsbGpuPresent;
 
 typedef struct AsbGpuCpuResponse {
@@ -276,8 +278,8 @@ typedef struct AsbGpuHost {
     AsbGpuCpuResponse *cpu_responses;
     unsigned cpu_wait_count;
     AsbGpuPresent *presents, *present_tail;
-    unsigned present_count;
-    uint64_t next_event_id;
+    unsigned present_count, fence_present_count;
+    uint64_t next_event_id, next_signal_serial;
     bool budget_change_pending;
     GHashTable *allocations, *surface_reservations;
     GHashTable *native_resources;
@@ -1138,11 +1140,39 @@ typedef struct AsbGpuDeferredSignal {
     AsbGpuControl *control;
     struct AsbGpuDeferredSignal *next;
     uint32_t process, count, dependencies;
+    uint64_t serial;
     AsbGpuDeferredDependency *deps;
     AsbGpuDeferredFence *fences;
     AsbGpuCpuWait *event;
     bool event_counted;
 } AsbGpuDeferredSignal;
+
+static bool gpu_present_depends_on_signal(const AsbGpuPresent *present,
+                                          const AsbGpuDeferredSignal *signal)
+{
+    if (!present->fence || !signal->serial || signal->serial > present->signal_serial) {
+        return false;
+    }
+    for (unsigned i = 0; i < signal->count; i++) {
+        if (signal->fences[i].backing == present->fence) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void gpu_present_signal_cancel(AsbGpuDeferredSignal *signal)
+{
+    AsbGpuHost *host = signal->control->host;
+    if (!host->fence_present_count) {
+        return;
+    }
+    for (AsbGpuPresent *p = host->presents; p; p = p->next) {
+        if (gpu_present_depends_on_signal(p, signal)) {
+            p->discarded = p->native_ready = true;
+        }
+    }
+}
 
 static void gpu_deferred_publish(AsbGpuFenceBacking *backing, uint32_t handle, uint64_t value)
 {
@@ -1154,6 +1184,17 @@ static void gpu_deferred_publish(AsbGpuFenceBacking *backing, uint32_t handle, u
         memory_region_set_dirty(host->fence_memory, backing->page * ASB_FENCE_PAGE_SIZE, 8);
     }
     gpu_latch_cpu_waits(host);
+    if (host->fence_present_count) {
+        for (AsbGpuPresent *p = host->presents; p; p = p->next) {
+            if (p->fence == backing && !p->native_ready) {
+                if (value == UINT64_MAX) {
+                    p->discarded = p->native_ready = true;
+                } else {
+                    p->fence_value_ready |= value >= p->fence_value;
+                }
+            }
+        }
+    }
     trace_asb_gpupv_fence_signal(handle, value);
 }
 
@@ -1242,6 +1283,7 @@ static void gpu_deferred_cancel(AsbGpuControl *c, uint32_t process, bool removed
             gpu_deferred_complete_event(s);
         }
         *link = s->next;
+        gpu_present_signal_cancel(s);
         trace_asb_gpupv_deferred_cancel(s->process, s->count, removed);
         gpu_deferred_free(s);
     }
@@ -1288,6 +1330,9 @@ static uint32_t gpu_deferred_reserve(const AsbGpuDeferredSignal *candidate,
 {
     if (!candidate->dependencies) {
         return 0;
+    }
+    if (candidate->count && candidate->control->host->next_signal_serial == UINT64_MAX) {
+        return STATUS_NO_MEMORY;
     }
     size_t dependency_bytes = candidate->dependencies * sizeof(*candidate->deps);
     size_t fence_bytes = candidate->count * sizeof(*candidate->fences);
@@ -1350,6 +1395,9 @@ static uint32_t gpu_deferred_prepare(AsbGpuHost *host, const uint8_t *data, uint
 
 static void gpu_deferred_accept(AsbGpuControl *c, AsbGpuDeferredSignal *s)
 {
+    if (s->count) {
+        s->serial = ++c->host->next_signal_serial;
+    }
     if (s->event) {
         c->host->cpu_wait_count++;
         s->event_counted = true;
@@ -5511,15 +5559,39 @@ done:
  * sequence; a submission receipt is not a ready frame. Pointers are guest-owned
  * opaque references; the host never dereferences them. A successful submission
  * retains a propagation obligation until the global send ring accepts it. */
+static void gpu_present_free(AsbGpuPresent *present)
+{
+    if (present) {
+        gpu_fence_owner_unref(present->fence);
+        g_free(present);
+    }
+}
+
+static bool gpu_present_fence_ready(AsbGpuHost *host, const AsbGpuPresent *present)
+{
+    if (!present->fence_value_ready) {
+        return false;
+    }
+    for (unsigned i = 0; i < G_N_ELEMENTS(host->controls); i++) {
+        AsbGpuControl *c = host->controls[i];
+        for (AsbGpuDeferredSignal *signal = c ? c->signals : NULL; signal; signal = signal->next) {
+            if (gpu_present_depends_on_signal(present, signal)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static void gpu_present_clear(AsbGpuHost *host)
 {
     while (host->presents) {
         AsbGpuPresent *present = host->presents;
         host->presents = present->next;
-        g_free(present);
+        gpu_present_free(present);
     }
     host->present_tail = NULL;
-    host->present_count = 0;
+    host->present_count = host->fence_present_count = 0;
 }
 
 static void gpu_present_cancel(AsbGpuHost *host, uint32_t process, uint32_t device,
@@ -5542,16 +5614,31 @@ static void gpu_flush_presents(AsbGpuHost *host)
     }
     g_autoptr(GHashTable) blocked_contexts = g_hash_table_new(g_direct_hash, g_direct_equal);
     g_autoptr(GHashTable) blocked_queues = g_hash_table_new(g_direct_hash, g_direct_equal);
+    g_autoptr(GHashTable) blocked_history = NULL;
     AsbGpuPresent **link = &host->presents;
     while (*link) {
         AsbGpuPresent *p = *link;
         gpointer context_key = GUINT_TO_POINTER(p->context);
         gpointer queue_key = GSIZE_TO_POINTER(p->native_queue);
-        if (!p->native_ready || g_hash_table_contains(blocked_contexts, context_key) ||
-            (p->native_queue && g_hash_table_contains(blocked_queues, queue_key))) {
-            g_hash_table_add(blocked_contexts, context_key);
+        gpointer history_key = GSIZE_TO_POINTER(p->queue);
+        if (p->fence && !p->native_ready) {
+            p->native_ready = gpu_present_fence_ready(host, p);
+        }
+        if (!p->native_ready ||
+            (p->context && g_hash_table_contains(blocked_contexts, context_key)) ||
+            (p->native_queue && g_hash_table_contains(blocked_queues, queue_key)) ||
+            (p->fence && blocked_history && g_hash_table_contains(blocked_history, history_key))) {
+            if (p->context) {
+                g_hash_table_add(blocked_contexts, context_key);
+            }
             if (p->native_queue) {
                 g_hash_table_add(blocked_queues, queue_key);
+            }
+            if (p->fence) {
+                if (!blocked_history) {
+                    blocked_history = g_hash_table_new(g_direct_hash, g_direct_equal);
+                }
+                g_hash_table_add(blocked_history, history_key);
             }
             link = &p->next;
             continue;
@@ -5582,7 +5669,10 @@ static void gpu_flush_presents(AsbGpuHost *host)
         trace_asb_gpupv_present_propagate(p->context, p->queue, p->token, p->discarded, id);
         *link = p->next;
         host->present_count--;
-        g_free(p);
+        if (p->fence) {
+            host->fence_present_count--;
+        }
+        gpu_present_free(p);
     }
     host->present_tail = host->presents;
     while (host->present_tail && host->present_tail->next) {
@@ -5614,16 +5704,32 @@ static unsigned gpu_present_response(AsbGpuPv *s, VMBusChanReq *req, const uint8
     uint32_t process = ldl_le_p(data + 8), handle = ldl_le_p(data + 24);
     AsbGpuContext *context = g_hash_table_lookup(host->contexts, GUINT_TO_POINTER(handle));
     uint64_t queue = ldq_le_p(data + 32), token = ldq_le_p(data + 40);
-    if (!context || context->native_failed || context->adapter != gpu_adapter_index(s) || context->process != process ||
-        (context->flags & DXG_CONTEXT_FLAG_SYNCHRONIZATION_ONLY) ||
-        !queue || !token) {
+    uint32_t sync = ldl_le_p(data + 64);
+    AsbGpuFence *fence = NULL;
+    AsbGpuDevice *device = NULL;
+    if (!queue || !token) {
         goto done;
     }
-    if (ldl_le_p(data + 64)) {
-        /* No-context/device-sync-object scheduling needs its own dependency
-         * tracking. Never propagate an unimplemented future dependency. */
-        *status = STATUS_NOT_SUPPORTED;
-        goto done;
+    if (!handle && sync) {
+        fence = g_hash_table_lookup(host->fences, GUINT_TO_POINTER(sync));
+        if (!fence || !fence->monitored || fence->no_wait || fence->process != process ||
+            !fence->backing || ldl_le_p(data + 28) || ldl_le_p(data + 60) ||
+            ldl_le_p(data + 68)) {
+            goto done;
+        }
+        device = g_hash_table_lookup(host->devices, GUINT_TO_POINTER(fence->device));
+        if (!device || device->process != process || device->adapter != gpu_adapter_index(s)) {
+            goto done;
+        }
+    } else {
+        if (!context || context->native_failed || context->adapter != gpu_adapter_index(s) ||
+            context->process != process || (context->flags & DXG_CONTEXT_FLAG_SYNCHRONIZATION_ONLY)) {
+            goto done;
+        }
+        if (sync) {
+            *status = STATUS_NOT_SUPPORTED;
+            goto done;
+        }
     }
     for (AsbGpuPresent *p = host->presents; p; p = p->next) {
         if (p->queue == queue && p->token == token) {
@@ -5639,20 +5745,27 @@ static unsigned gpu_present_response(AsbGpuPv *s, VMBusChanReq *req, const uint8
         *status = STATUS_NO_MEMORY;
         goto done;
     }
-    p->adapter = context->adapter;
+    p->adapter = device ? device->adapter : context->adapter;
     p->process = process;
     p->context = handle;
-    p->device = context->device;
+    p->device = device ? device->handle : context->device;
     p->queue = queue;
     p->token = token;
     p->buffer = ldq_le_p(data + 48);
     p->flags = ldl_le_p(data + 56);
     p->native_ready = true;
-    if (context->native_queue) {
+    if (fence) {
+        p->fence = gpu_fence_owner_ref(fence->backing);
+        p->fence_value = fence->backing->redirected_value;
+        p->signal_serial = host->next_signal_serial;
+        p->fence_value_ready = gpu_fence_value(fence) >= p->fence_value;
+        p->discarded = gpu_fence_value(fence) == UINT64_MAX;
+        p->native_ready = p->discarded || gpu_present_fence_ready(host, p);
+    } else if (context->native_queue) {
         AsbGpuControl *c = host->controls[context->adapter];
         AsbGpuNativeQueue *q = c ? g_hash_table_lookup(c->queues, &context->native_queue) : NULL;
         if (!q || c->epoch != context->native_epoch || q->client != context->native_client) {
-            g_free(p);
+            gpu_present_free(p);
             goto done;
         }
         p->native_queue = q->id;
@@ -5677,6 +5790,9 @@ static void gpu_present_commit(AsbGpuHost *host, AsbGpuPresent *p)
     }
     host->present_tail = p;
     host->present_count++;
+    if (p->fence) {
+        host->fence_present_count++;
+    }
     trace_asb_gpupv_present_queue(p->process, p->context, p->queue, p->token, p->flags);
 }
 
@@ -7111,7 +7227,7 @@ static void gpu_notify(VMBusChannel *chan)
                 gpu_deferred_free(pending_signal);
                 gpu_surface_pending_abort(pending_allocation);
                 gpu_pending_share_free(pending_share);
-                g_free(pending_present);
+                gpu_present_free(pending_present);
                 vmbus_free_req(req);
                 break; /* Retain the request for send-ring backpressure. */
             }
@@ -7337,7 +7453,7 @@ static void gpu_notify(VMBusChannel *chan)
         gpu_deferred_free(pending_signal);
         gpu_surface_pending_abort(pending_allocation);
         gpu_pending_share_free(pending_share);
-        g_free(pending_present);
+        gpu_present_free(pending_present);
         vmbus_free_req(req);
         vmbus_channel_recv_pop(chan);
         processed++;
