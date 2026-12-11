@@ -52,7 +52,6 @@ struct VMBusDeviceClass {
 
     QemuUUID classid;
     QemuUUID instanceid;     /* Fixed UUID for singleton devices */
-    uint16_t channel_flags;
     uint16_t mmio_size_mb;
 
     /* Extensions to standard device callbacks */
@@ -90,6 +89,7 @@ struct VMBusDevice {
     DeviceState parent;
     QemuUUID instanceid;
     uint16_t num_channels;
+    uint16_t channel_flags;
     VMBusChannel *channels;
     AddressSpace *dma_as;
 };

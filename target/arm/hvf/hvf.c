@@ -2541,9 +2541,10 @@ static bool asb_hyperv_read_register(CPUState *cpu, VirtMachineState *vms,
         if (vms->asb_hyperv_synic_probe) {
             *lo |= (1u << 2) | (1u << 3) | (1u << 4) |
                    (UINT64_C(1) << 36) | (UINT64_C(1) << 37);
+            *hi |= UINT64_C(1) << 13;
         }
         if (vms->asb_hyperv_arm64_init_probe) {
-            *hi = UINT64_C(1) << 8; /* ARM64 feature bit 72: crash registers. */
+            *hi |= UINT64_C(1) << 8; /* ARM64 feature bit 72: crash registers. */
         }
         return true;
     case 0x210 ... 0x214: /* Per-VP crash parameters, recorded in the trace. */
