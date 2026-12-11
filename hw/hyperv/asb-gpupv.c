@@ -42,6 +42,7 @@
 #define STATUS_NO_MORE_FILES UINT32_C(0x80000006)
 #define STATUS_NO_MEMORY UINT32_C(0xc0000017)
 #define STATUS_PENDING UINT32_C(0x103)
+#define STATUS_GRAPHICS_TRY_AGAIN_LATER UINT32_C(0xc01e0104)
 #define DXG_MAX_MESSAGE (128 * 1024)
 #define DXG_CREATE_DEVICE 0
 #define DXG_DESTROY_DEVICE 1
@@ -65,6 +66,7 @@
 #define DXG_INTERNAL_ADAPTER_INFO 36
 #define DXG_GET_STANDARD_ALLOCATION_DATA 39
 #define DXG_GET_NODE_METADATA 44
+#define DXG_IS_SYNC_OBJECT_SIGNALED 46
 #define DXG_QUERY_STATISTICS 48
 #define DXG_CHANGE_VIDEO_MEMORY_RESERVATION 49
 #define DXG_GET_DRIVER_STORE_FILE 53
@@ -6298,7 +6300,8 @@ static unsigned gpu_response(AsbGpuPv *s, VMBusChanReq *req, uint8_t response[AS
                     (sync_type == 5 && s->host->fence_mapped && s->global_peer &&
                      s->global_peer->io_space_start == ASB_GPUPV_MMIO_BASE &&
                      s->global_peer->io_space_length >= ASB_FENCE_RAM_SIZE &&
-                     (sync_flags == 0x80 || sync_flags == 0x83 || sync_flags == 0x483) &&
+                     (sync_flags == 0x80 || sync_flags == 0x83 || sync_flags == 0x483 ||
+                      sync_flags == 0x80000083) &&
                      ldl_le_p(data + *offset + 64) <= 1))) {
             uint32_t process = ldl_le_p(data + *offset + 8);
             uint32_t handle = ldl_le_p(data + *offset + 24);
@@ -6431,6 +6434,38 @@ static unsigned gpu_response(AsbGpuPv *s, VMBusChanReq *req, uint8_t response[AS
             }
         }
         *pending_wait = wait;
+        *status = 0;
+        goto status_only;
+    }
+    if (*command == DXG_IS_SYNC_OBJECT_SIGNALED) {
+        *status = STATUS_INVALID_PARAMETER;
+        if (ASB_GPUPV_GET_CLASS(s)->global || !s->host || !s->adapter_opens ||
+            !qatomic_read(&s->driver_package_enabled) || !req->need_comp ||
+            req->msglen - *offset != 32) {
+            goto status_only;
+        }
+        AsbGpuHost *host = s->host;
+        uint32_t process = ldl_le_p(data + *offset + 8);
+        uint32_t handle = ldl_le_p(data + *offset + 24);
+        AsbGpuFence *fence = g_hash_table_lookup(host->fences, GUINT_TO_POINTER(handle));
+        if (!g_hash_table_contains(host->processes, GUINT_TO_POINTER(process)) ||
+            !gpu_fence_process_matches(host, fence, process, true) ||
+            !fence->backing || fence->monitored || fence->backing->page != ASB_FENCE_PAGES) {
+            goto status_only;
+        }
+        uint64_t completed = gpu_fence_value(fence);
+        for (unsigned i = 0; i < G_N_ELEMENTS(host->controls); i++) {
+            AsbGpuControl *c = host->controls[i];
+            for (AsbGpuDeferredSignal *signal = c ? c->signals : NULL; signal; signal = signal->next) {
+                for (unsigned j = 0; j < signal->count; j++) {
+                    if (signal->fences[j].backing == fence->backing &&
+                        signal->fences[j].value > completed) {
+                        *status = STATUS_GRAPHICS_TRY_AGAIN_LATER;
+                        goto status_only;
+                    }
+                }
+            }
+        }
         *status = 0;
         goto status_only;
     }
