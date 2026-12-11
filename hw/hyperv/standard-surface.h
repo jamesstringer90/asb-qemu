@@ -17,12 +17,16 @@
 #define ASB_SURFACE_WRITE_WATCH 16u
 #define ASB_SURFACE_SYSTEM_MEMORY 32u
 #define ASB_SURFACE_NATIVE_ALLOCATION 64u
+#define ASB_SURFACE_RENDER_TARGET 128u
+#define ASB_SURFACE_UNORDERED_ACCESS 256u
+#define ASB_SHARED_TEXTURE_FLAGS (ASB_SURFACE_SIMULTANEOUS_ACCESS | ASB_SURFACE_RENDER_TARGET | ASB_SURFACE_UNORDERED_ACCESS)
 /* Request-only flag. The key/slot/epoch identify reserved storage, not a
  * published allocation. CreateAllocation consumes it and clears this flag. */
 #define ASB_SURFACE_RESERVED UINT32_C(0x80000000)
 #define ASB_SURFACE_KIND_BUFFER 3u
 #define ASB_SURFACE_KIND_STAGING 4u
 #define ASB_SURFACE_KIND_NATIVE_HEAP 5u
+#define ASB_SURFACE_KIND_SHARED_TEXTURE 6u
 #define ASB_SURFACE_POOL_FEATURE_BUFFERS 1u
 #define ASB_SURFACE_POOL_FEATURE_ADMISSION 2u
 #define ASB_SURFACE_POOL_FEATURE_NATIVE_LEASES 4u
@@ -42,6 +46,7 @@
 #define ASB_SURFACE_POOL_FEATURE_SYSTEM_MEMORY 131072u
 #define ASB_SURFACE_POOL_FEATURE_NATIVE_ALLOCATION 262144u
 #define ASB_SURFACE_POOL_FEATURE_SHARED_BUDGET 524288u
+#define ASB_SURFACE_POOL_FEATURE_SHARED_TEXTURES 1048576u
 #define ASB_SURFACE_POOL_REQUIRED_FEATURES (ASB_SURFACE_POOL_FEATURE_BUFFERS | ASB_SURFACE_POOL_FEATURE_ADMISSION | \
     ASB_SURFACE_POOL_FEATURE_NATIVE_LEASES | ASB_SURFACE_POOL_FEATURE_BACKING_ACCOUNTING | \
     ASB_SURFACE_POOL_FEATURE_EXACT_RPC_PROCESS | ASB_SURFACE_POOL_FEATURE_CLIENT_EXIT | \
@@ -65,6 +70,38 @@ static inline uint32_t asb_surface_format_bytes(uint32_t format)
     default:
         return 0;
     }
+}
+static inline uint32_t asb_shared_texture_format_bytes(uint32_t format)
+{
+    switch (format) {
+    case 2: case 3: case 4:
+        return 16;
+    case 10: case 11: case 12: case 13: case 14:
+    case 16: case 17: case 18:
+        return 8;
+    case 24: case 25: case 26: case 28: case 29: case 30: case 31: case 32:
+    case 34: case 35: case 36: case 37: case 38:
+    case 41: case 42: case 43: case 67: case 87: case 88: case 91: case 93:
+        return 4;
+    case 49: case 50: case 51: case 52:
+    case 54: case 56: case 57: case 58: case 59: case 85: case 86: case 115:
+        return 2;
+    case 61: case 62: case 63: case 64: case 65:
+        return 1;
+    default:
+        return 0;
+    }
+}
+static inline int asb_shared_texture_layout(uint32_t width, uint32_t height, uint32_t format,
+                                             uint32_t *row_pitch, uint64_t *bytes)
+{
+    uint32_t texel = asb_shared_texture_format_bytes(format);
+    if (!texel || !width || width > 16384 || !height || height > 16384)
+        return 0;
+    uint64_t pitch = ((uint64_t)width * texel + 255) & ~UINT64_C(255);
+    *row_pitch = (uint32_t)pitch;
+    *bytes = (pitch * height + 65535) & ~UINT64_C(65535);
+    return 1;
 }
 /* A native import pins storage independently of Windows allocation handles.
  * The upper word is the allocation key, preventing ABA on a recycled slot.

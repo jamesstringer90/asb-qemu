@@ -4238,6 +4238,20 @@ static bool gpu_surface_valid(const AsbGpuHost *host, const AsbStandardSurface *
     uint32_t width = le32_to_cpu(v->width), height = le32_to_cpu(v->height);
     uint32_t format = le32_to_cpu(v->format);
     uint32_t kind = le32_to_cpu(v->kind);
+    if (kind == ASB_SURFACE_KIND_SHARED_TEXTURE) {
+        uint32_t pitch;
+        uint64_t bytes;
+        uint32_t flags = le32_to_cpu(v->flags);
+        return le64_to_cpu(v->magic) == ASB_STANDARD_SURFACE_MAGIC &&
+               le32_to_cpu(v->version) == ASB_STANDARD_SURFACE_VERSION &&
+               (flags & ASB_SURFACE_SIMULTANEOUS_ACCESS) &&
+               !(flags & ~ASB_SHARED_TEXTURE_FLAGS) &&
+               asb_shared_texture_layout(width, height, format, &pitch, &bytes) &&
+               le32_to_cpu(v->row_pitch) == pitch && le64_to_cpu(v->bytes) == bytes &&
+               host->surface_bytes >= host->surface_data_offset &&
+               bytes <= host->surface_bytes - host->surface_data_offset &&
+               !v->resource_key && !v->slot && !v->epoch;
+    }
     bool staging = kind == ASB_SURFACE_KIND_STAGING;
     uint64_t pitch = ROUND_UP((uint64_t)width * asb_surface_format_bytes(format), 256);
     uint64_t bytes = ROUND_UP(pitch * height, kind == 2 || staging ? 4096 : 65536);
@@ -4788,6 +4802,11 @@ static unsigned gpu_surface_create(AsbGpuPv *s, VMBusChanReq *req, const uint8_t
         return 0;
     }
     bool native = (le32_to_cpu(description.flags) & ASB_SURFACE_NATIVE_ALLOCATION) != 0;
+    bool shared_texture = le32_to_cpu(description.kind) == ASB_SURFACE_KIND_SHARED_TEXTURE;
+    if (shared_texture && (!(flags & 2u) || (flags & 0x20u) || (ldl_le_p(data + 64) & 1u))) {
+        *status = STATUS_NOT_SUPPORTED;
+        return 0;
+    }
     AsbGpuAllocation *a;
     if (native) {
         if (!gpu_native_allocation_description(&description, control) ||
@@ -4910,9 +4929,9 @@ static unsigned gpu_surface_create(AsbGpuPv *s, VMBusChanReq *req, const uint8_t
                       : 0));
     stq_le_p(response + 32, le64_to_cpu(description.bytes));
     stq_le_p(response + 40, a->handle); /* opaque allocation cookie */
-    stl_le_p(response + 48, native ? 0 : le32_to_cpu(description.width));
-    stl_le_p(response + 52, native ? 0 : le32_to_cpu(description.height));
-    stl_le_p(response + 56, native || le32_to_cpu(description.kind) == ASB_SURFACE_KIND_BUFFER ? 0
+    stl_le_p(response + 48, native || shared_texture ? 0 : le32_to_cpu(description.width));
+    stl_le_p(response + 52, native || shared_texture ? 0 : le32_to_cpu(description.height));
+    stl_le_p(response + 56, native || shared_texture || le32_to_cpu(description.kind) == ASB_SURFACE_KIND_BUFFER ? 0
                             : le32_to_cpu(description.format) == 87                  ? 21
                             : le32_to_cpu(description.format) == 88                  ? 22
                             : le32_to_cpu(description.format) == 49                  ? 91
@@ -7783,6 +7802,7 @@ static void gpu_realize(VMBusDevice *dev, Error **errp)
                     ASB_SURFACE_POOL_FEATURE_DYNAMIC_MEMORY_BUDGET |
                     ASB_SURFACE_POOL_FEATURE_FP16 |
                     ASB_SURFACE_POOL_FEATURE_RGB10A2 | ASB_SURFACE_POOL_FEATURE_ALPHA8_SHARED |
+                    ASB_SURFACE_POOL_FEATURE_SHARED_TEXTURES |
                     ASB_SURFACE_POOL_FEATURE_BACKING_ACCOUNTING |
                     ASB_SURFACE_POOL_FEATURE_EXACT_RPC_PROCESS |
                     ASB_SURFACE_POOL_FEATURE_CLIENT_EXIT |
