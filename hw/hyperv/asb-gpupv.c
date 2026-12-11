@@ -3084,6 +3084,7 @@ static void gpu_control_start(void *opaque)
 {
     AsbGpuPv *s = opaque;
     AsbSurfacePoolHeader *header = (void *)s->host->surface_ram;
+    qatomic_or(&header->features, cpu_to_le32(ASB_SURFACE_POOL_FEATURE_SHARED_VIDEO));
 #ifdef CONFIG_DARWIN
     if (geteuid()) {
         qatomic_or(&header->features, cpu_to_le32(ASB_SURFACE_POOL_FEATURE_NATIVE_ALLOCATION));
@@ -4220,15 +4221,20 @@ static bool gpu_surface_valid(const AsbGpuHost *host, const AsbStandardSurface *
     uint32_t format = le32_to_cpu(v->format);
     uint32_t kind = le32_to_cpu(v->kind);
     bool staging = kind == ASB_SURFACE_KIND_STAGING;
+    bool video = asb_surface_video_format(format) && kind == 1 &&
+                 !((width | height) & 1) &&
+                 le32_to_cpu(v->flags) == ASB_SURFACE_SIMULTANEOUS_ACCESS;
     uint64_t pitch = ROUND_UP((uint64_t)width * asb_surface_format_bytes(format), 256);
-    uint64_t bytes = ROUND_UP(pitch * height, kind == 2 || staging ? 4096 : 65536);
+    uint64_t bytes = ROUND_UP(pitch * asb_surface_rows(format, height),
+                              kind == 2 || staging ? 4096 : 65536);
     return le64_to_cpu(v->magic) == ASB_STANDARD_SURFACE_MAGIC &&
            le32_to_cpu(v->version) == ASB_STANDARD_SURFACE_VERSION &&
            (kind == 1 || kind == 2 || staging) && width && width <= 16384 &&
            height && height <= 16384 &&
            (staging ? format == 88
                     : format == 87 || format == 28 || format == 88 || format == 10 || format == 24 ||
-                          (kind == 1 && (format == 49 || format == 61 || format == 65))) &&
+                          (kind == 1 && (format == 49 || format == 61 || format == 65)) ||
+                          video) &&
            le32_to_cpu(v->row_pitch) == pitch && le64_to_cpu(v->bytes) == bytes &&
            bytes <= ASB_STANDARD_SURFACE_MAX_BYTES && !v->resource_key &&
            !(le32_to_cpu(v->flags) & ~ASB_SURFACE_SIMULTANEOUS_ACCESS) &&
