@@ -134,7 +134,7 @@ typedef struct AsbGpuFence {
     uint32_t handle;
     uint32_t paging_queue;
     uint32_t process, device, page;
-    bool monitored, no_signal, no_wait;
+    bool monitored, no_signal, no_wait, global_legacy;
     uint64_t value;
     AsbGpuFenceBacking *backing;
 } AsbGpuFence;
@@ -367,10 +367,39 @@ static uint64_t gpu_fence_value(const AsbGpuFence *fence)
     return fence->backing ? fence->backing->value : fence->value;
 }
 
-static bool gpu_fence_context_matches(const AsbGpuFence *fence, uint32_t process,
-                                       uint32_t device, bool legacy)
+static bool gpu_fence_process_matches(AsbGpuHost *host,
+                                     const AsbGpuFence *fence, uint32_t process,
+                                     bool wait)
 {
-    return fence && fence->process == process && !fence->no_wait &&
+    if (!fence || (wait ? fence->no_wait : fence->no_signal)) {
+        return false;
+    }
+    if (fence->process == process) {
+        return true;
+    }
+    if (!fence->global_legacy || !process || !fence->backing ||
+        !fence->backing->published || !fence->backing->shared_handle ||
+        fence->backing->page != ASB_FENCE_PAGES) {
+        return false;
+    }
+    GHashTableIter iter;
+    gpointer value;
+    g_hash_table_iter_init(&iter, host->fences);
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+        const AsbGpuFence *alias = value;
+        if (alias->process == process && alias->backing == fence->backing &&
+            !alias->monitored && !(wait ? alias->no_wait : alias->no_signal)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool gpu_fence_context_matches(AsbGpuHost *host,
+                                     const AsbGpuFence *fence, uint32_t process,
+                                     uint32_t device, bool legacy)
+{
+    return gpu_fence_process_matches(host, fence, process, true) &&
            (legacy ? !fence->monitored && fence->backing &&
                          fence->backing->page == ASB_FENCE_PAGES
                    : fence->monitored && fence->device == device);
@@ -558,6 +587,7 @@ static unsigned gpu_shared_fence_response(AsbGpuPv *s, VMBusChanReq *req, const 
     fence->process = process;
     fence->device = legacy ? 0 : device->handle;
     fence->monitored = !legacy;
+    fence->global_legacy = legacy && !object;
     fence->no_signal = flags & 0x10;
     fence->no_wait = flags & 0x20;
     fence->page = backing->page;
@@ -3449,7 +3479,7 @@ static bool gpu_control_gpu_wait(AsbGpuPv *s, VMBusChanReq *req)
         uint64_t value = ldq_le_p(data + 40 + i * 8);
         uint32_t fence_handle = ldl_le_p(data + 40 + count * 8 + i * 4);
         AsbGpuFence *fence = g_hash_table_lookup(host->fences, GUINT_TO_POINTER(fence_handle));
-        if (!gpu_fence_context_matches(fence, process, context->device, data[32])) {
+        if (!gpu_fence_context_matches(host, fence, process, context->device, data[32])) {
             return false;
         }
         if (gpu_fence_value(fence) >= value) {
@@ -6316,7 +6346,7 @@ static unsigned gpu_response(AsbGpuPv *s, VMBusChanReq *req, uint8_t response[AS
             uint32_t fence_handle = ldl_le_p(data + *offset + 40 + count * 8 + i * 4);
             AsbGpuFence *fence =
                 g_hash_table_lookup(s->host->fences, GUINT_TO_POINTER(fence_handle));
-            if (!gpu_fence_context_matches(fence, process, context->device, data[*offset + 32])) {
+            if (!gpu_fence_context_matches(s->host, fence, process, context->device, data[*offset + 32])) {
                 goto status_only;
             }
             ready &= gpu_fence_value(fence) >= value;
@@ -6424,7 +6454,7 @@ static unsigned gpu_response(AsbGpuPv *s, VMBusChanReq *req, uint8_t response[AS
             uint32_t handle = ldl_le_p(data + *offset + 56 + i * 4);
             AsbGpuFence *fence = g_hash_table_lookup(s->host->fences, GUINT_TO_POINTER(handle));
             uint64_t value = ldq_le_p(data + *offset + (legacy ? 40 : base + i * 8));
-            if (!fence || fence->no_signal || fence->process != process ||
+            if (!gpu_fence_process_matches(s->host, fence, process, false) ||
                 (legacy ? fence->monitored || !fence->backing : !fence->monitored) ||
                 (!(flags & 4) && value < gpu_fence_value(fence))) {
                 goto status_only;
