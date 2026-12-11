@@ -47,6 +47,7 @@
 #define DXG_DESTROY_DEVICE 1
 #define DXG_QUERY_ADAPTER_INFO 2
 #define DXG_DDI_QUERY_ADAPTER_INFO 3
+#define DXG_ALLOCATION_RESTRICT_SHARED_ACCESS UINT32_C(0x10)
 #define DXG_CREATE_CONTEXT 6
 #define DXG_DESTROY_CONTEXT 7
 #define DXG_CONTEXT_FLAG_DISABLE_GPU_TIMEOUT UINT32_C(4)
@@ -83,6 +84,7 @@
 #define KMT_PHYSICAL_ADAPTER_COUNT 30
 #define KMT_PHYSICAL_ADAPTER_DEVICE_IDS 31
 #define KMT_UMD_FILE_NAME 1
+#define KMT_CURRENT_DISPLAY_MODE 9
 #define KMT_QUERY_REGISTRY 48
 #define ASB_DRIVER_DIR                                                                             \
     "C:\\Windows\\System32\\DriverStore\\FileRepository\\asbmetal.inf_arm64_development"
@@ -163,6 +165,7 @@ typedef struct AsbGpuContext {
     unsigned adapter;
     struct AsbGpuHost *host;
     uint32_t handle, process, device, client_hint, flags;
+    int32_t in_process_priority;
     uint64_t native_epoch, native_client, native_queue, native_wait_ticket;
     bool native_failed;
 } AsbGpuContext;
@@ -311,6 +314,7 @@ struct AsbGpuPv {
     char *secondary_umd_path;
     uint64_t umd_version;
     bool umd_version_valid;
+    bool umd_d3d11;
     bool inline_dispatch;
     AsbGpuHost *host;
     /* The adapter keeps the global endpoint (the fence RAM owner) alive. */
@@ -322,6 +326,7 @@ struct AsbGpuPv {
     uint64_t surface_bytes;
     uint64_t dedicated_bytes;
     uint32_t surface_slots;
+    AsbGpuDisplayModeInfo display_mode;
 };
 
 struct AsbGpuPvClass {
@@ -1105,6 +1110,8 @@ typedef struct AsbGpuDeferredSignal {
     uint32_t process, count, dependencies;
     AsbGpuDeferredDependency *deps;
     AsbGpuDeferredFence *fences;
+    AsbGpuCpuWait *event;
+    bool event_counted;
 } AsbGpuDeferredSignal;
 
 static void gpu_deferred_publish(AsbGpuFenceBacking *backing, uint32_t handle, uint64_t value)
@@ -1120,9 +1127,26 @@ static void gpu_deferred_publish(AsbGpuFenceBacking *backing, uint32_t handle, u
     trace_asb_gpupv_fence_signal(handle, value);
 }
 
+static void gpu_deferred_complete_event(AsbGpuDeferredSignal *signal)
+{
+    if (signal->event) {
+        AsbGpuHost *host = signal->control->host;
+        assert(signal->event_counted && host->cpu_wait_count);
+        host->cpu_wait_count--;
+        signal->event_counted = false;
+        gpu_register_cpu_wait(host, signal->event);
+        signal->event = NULL;
+    }
+}
+
 static void gpu_deferred_free(AsbGpuDeferredSignal *signal)
 {
     if (signal) {
+        if (signal->event_counted) {
+            assert(signal->control->host->cpu_wait_count);
+            signal->control->host->cpu_wait_count--;
+        }
+        g_free(signal->event);
         for (unsigned i = 0; i < signal->count; i++) {
             gpu_fence_backing_unref(signal->fences[i].backing);
         }
@@ -1147,6 +1171,7 @@ static void gpu_deferred_flush(AsbGpuControl *c)
             gpu_deferred_publish(signal->fences[i].backing, signal->fences[i].handle,
                                  signal->fences[i].value);
         }
+        gpu_deferred_complete_event(signal);
         *link = signal->next;
         trace_asb_gpupv_deferred_signal(signal->process, signal->count, false);
         gpu_deferred_free(signal);
@@ -1184,6 +1209,7 @@ static void gpu_deferred_cancel(AsbGpuControl *c, uint32_t process, bool removed
                 /* D3D12 reserves UINT64_MAX for device removal, not success. */
                 gpu_deferred_publish(s->fences[i].backing, s->fences[i].handle, UINT64_MAX);
             }
+            gpu_deferred_complete_event(s);
         }
         *link = s->next;
         trace_asb_gpupv_deferred_cancel(s->process, s->count, removed);
@@ -1294,6 +1320,10 @@ static uint32_t gpu_deferred_prepare(AsbGpuHost *host, const uint8_t *data, uint
 
 static void gpu_deferred_accept(AsbGpuControl *c, AsbGpuDeferredSignal *s)
 {
+    if (s->event) {
+        c->host->cpu_wait_count++;
+        s->event_counted = true;
+    }
     if (c->signal_tail) {
         c->signal_tail->next = s;
     } else {
@@ -1520,6 +1550,7 @@ static void gpu_control_wait_failed(AsbGpuControl *c, uint64_t ticket)
         for (unsigned i = 0; i < s->count; i++) {
             gpu_deferred_publish(s->fences[i].backing, s->fences[i].handle, UINT64_MAX);
         }
+        gpu_deferred_complete_event(s);
         *link = s->next;
         gpu_deferred_free(s);
     }
@@ -1661,6 +1692,7 @@ static void gpu_control_fail_queue(AsbGpuControl *c, uint64_t queue)
         for (unsigned i = 0; i < signal->count; i++) {
             gpu_deferred_publish(signal->fences[i].backing, signal->fences[i].handle, UINT64_MAX);
         }
+        gpu_deferred_complete_event(signal);
         *link = signal->next;
         gpu_deferred_free(signal);
     }
@@ -3141,6 +3173,20 @@ static uint32_t gpu_register_clock_anchor(AsbGpuControl *c, uint32_t process,
     return 0;
 }
 
+static bool gpu_display_mode_valid(const AsbGpuDisplayModeInfo *mode)
+{
+    if (!memcmp(mode, &(AsbGpuDisplayModeInfo){0}, sizeof(*mode))) {
+        return true;
+    }
+    uint32_t format = le32_to_cpu(mode->format);
+    uint32_t rotation = le32_to_cpu(mode->rotation);
+    return !mode->source && mode->width && mode->height &&
+           (format == 20 || format == 22 || format == 23 || format == 41) &&
+           mode->integer_refresh && mode->refresh_numerator && mode->refresh_denominator &&
+           le32_to_cpu(mode->scanline) <= 3 && rotation >= 1 && rotation <= 4 &&
+           le32_to_cpu(mode->fixed_output) <= 2 && !mode->flags[0] && !mode->flags[1];
+}
+
 /* Consume only this driver's explicit escape. Ordinary/unknown escapes keep
  * their standard rejection behavior. The pending request is bounded and owns
  * its completion; consuming the receive ring does not fabricate completion. */
@@ -3154,10 +3200,11 @@ static int gpu_control_escape(AsbGpuPv *s, VMBusChanReq *req)
     unsigned private_bytes = req->msglen >= offset + 48 ? ldl_le_p(data + offset + 40) : 0;
     bool admission = private_bytes == sizeof(AsbGpuSurfaceAdmission);
     bool clock_anchor = private_bytes == sizeof(AsbGpuClockAnchor);
+    bool display_mode = private_bytes == sizeof(AsbGpuDisplayMode);
     unsigned compact = offset + 48 + private_bytes;
     if (!req->need_comp || req->msglen < offset + 48 || ldl_le_p(data + offset + 16) != 13 ||
         (clock_anchor && req->pkt_type != VMBUS_PACKET_DATA_INBAND) ||
-        (private_bytes != sizeof(AsbGpuControlMessage) && !admission && !clock_anchor) ||
+        (private_bytes != sizeof(AsbGpuControlMessage) && !admission && !clock_anchor && !display_mode) ||
         (req->msglen != compact && req->msglen != compact + 8)) {
         return false;
     }
@@ -3166,12 +3213,36 @@ static int gpu_control_escape(AsbGpuPv *s, VMBusChanReq *req)
     memcpy(&m, data + 48, sizeof(m));
     if (le64_to_cpu(m.magic) != ASB_GPU_CONTROL_MAGIC ||
         le32_to_cpu(m.version) != ASB_GPU_CONTROL_VERSION ||
-        clock_anchor != (le32_to_cpu(m.type) == ASB_GPU_CONTROL_CLOCK_ANCHOR)) {
+        clock_anchor != (le32_to_cpu(m.type) == ASB_GPU_CONTROL_CLOCK_ANCHOR) ||
+        display_mode != (le32_to_cpu(m.type) == ASB_GPU_CONTROL_DISPLAY_MODE)) {
         return false;
     }
     AsbGpuControl *c = gpu_adapter_control(s);
     if (!c) {
         return false;
+    }
+    if (display_mode) {
+        AsbGpuDisplayMode update;
+        memcpy(&update, data + 48, sizeof(update));
+        uint32_t process = ldl_le_p(data + 8), device = ldl_le_p(data + 28);
+        AsbGpuDevice *d = g_hash_table_lookup(s->host->devices, GUINT_TO_POINTER(device));
+        bool valid = !ASB_GPUPV_GET_CLASS(s)->global &&
+            s->adapter_opens && qatomic_read(&s->driver_package_enabled) &&
+            d && d->adapter == c->adapter && d->process == process &&
+            !ldl_le_p(data + 32) && !ldl_le_p(data + 36) && !ldl_le_p(data + 44) &&
+            !m.status && !m.reserved && !m.client && !m.epoch &&
+            !m.sequence && !m.object && !m.value && gpu_display_mode_valid(&update.mode);
+        update.control.type = cpu_to_le32(ASB_GPU_CONTROL_COMPLETE);
+        update.control.status = cpu_to_le32(valid ? 0 : UINT32_C(0x80070057));
+        if (vmbus_channel_reserve(req->chan, 0, sizeof(update)) < 0 ||
+            vmbus_channel_send_completion(req, &update, sizeof(update)) < 0) {
+            return -1;
+        }
+        if (valid) {
+            s->display_mode = update.mode;
+        }
+        vmbus_free_req(req);
+        return true;
     }
     if (c->pending_count >= ASB_GPU_CONTROL_MAX_PENDING) {
         /* Capacity refusal owns no storage and dispatches no work. Return
@@ -4692,7 +4763,9 @@ static unsigned gpu_surface_create(AsbGpuPv *s, VMBusChanReq *req, const uint8_t
      * primary description we generate, never opaque vendor data or sysmem. */
     if (!owner || owner->adapter != gpu_adapter_index(s) || owner->process != process || ldl_le_p(data + 28) || runtime_size > 4096 ||
         (resource_size && resource_size != sizeof(AsbStandardSurface)) || count != 1 ||
-        (flags & ~(0x4767u | allow_not_zeroed | (system_capable ? write_watch : 0))) ||
+        (flags & ~(0x4767u | DXG_ALLOCATION_RESTRICT_SHARED_ACCESS | allow_not_zeroed |
+                   (system_capable ? write_watch : 0))) ||
+        ((flags & DXG_ALLOCATION_RESTRICT_SHARED_ACCESS) && (flags & 0x42u) != 0x42u) ||
         ((flags & 2) && !(flags & 1)) ||
         length !=
             ROUND_UP(64 + 12 + runtime_size + resource_size + sizeof(AsbStandardSurface), 8) ||
@@ -4825,7 +4898,7 @@ static unsigned gpu_surface_create(AsbGpuPv *s, VMBusChanReq *req, const uint8_t
      * 16-byte header, 72-byte allocinfo, then the returned private data. */
     stl_le_p(response, flags);
     stl_le_p(response + 4, a->resource);
-    stl_le_p(response + 8, flags & 2 ? a->resource : 0);
+    stl_le_p(response + 8, (flags & 2) && !(flags & DXG_ALLOCATION_RESTRICT_SHARED_ACCESS) ? a->resource : 0);
     stl_le_p(response + 16, a->handle);
     stl_le_p(response + 20, sizeof(AsbStandardSurface));
     stl_le_p(response + 24,
@@ -4867,7 +4940,9 @@ static void gpu_surface_commit(AsbGpuHost *host, AsbGpuAllocation *a)
             }
             backing->published = true;
             if (backing->shared_handle) {
-                g_hash_table_insert(host->shared_surfaces, GUINT_TO_POINTER(backing->shared_handle), backing);
+                if (!(backing->flags & DXG_ALLOCATION_RESTRICT_SHARED_ACCESS)) {
+                    g_hash_table_insert(host->shared_surfaces, GUINT_TO_POINTER(backing->shared_handle), backing);
+                }
                 gpu_native_share_event(host->controls[backing->owner_adapter],
                     ASB_GPU_CONTROL_NATIVE_SHARE_PUBLISHED, backing->native_client,
                     le64_to_cpu(backing->surface.resource_key), le64_to_cpu(backing->surface.bytes));
@@ -4889,7 +4964,7 @@ static void gpu_surface_commit(AsbGpuHost *host, AsbGpuAllocation *a)
         }
         smp_wmb();
         backing->published = true;
-        if (backing->shared_handle) {
+        if (backing->shared_handle && !(backing->flags & DXG_ALLOCATION_RESTRICT_SHARED_ACCESS)) {
             g_hash_table_insert(host->shared_surfaces, GUINT_TO_POINTER(backing->shared_handle),
                                 backing);
         }
@@ -5687,12 +5762,9 @@ static unsigned gpu_response(AsbGpuPv *s, VMBusChanReq *req, uint8_t response[AS
         goto status_only;
     }
     if (*command == 33 || *command == 61) {
-        /* Published dxgkrnl SET/GETCONTEXTSCHEDULINGPRIORITY layout.
-         * These software contexts have no deferred GPU submissions. They
-         * support the default scheduling priority, including a reset to zero;
-         * a non-default priority is still rejected rather than ignored. */
         unsigned length = req->msglen - *offset;
         bool set = *command == 33;
+        int32_t result_priority = 0;
         *status = STATUS_INVALID_PARAMETER;
         if (!ASB_GPUPV_GET_CLASS(s)->global && s->host && s->adapter_opens &&
             qatomic_read(&s->driver_package_enabled) && req->need_comp && length == (set ? 40 : 32)) {
@@ -5702,15 +5774,25 @@ static unsigned gpu_response(AsbGpuPv *s, VMBusChanReq *req, uint8_t response[AS
             uint8_t in_process = data[*offset + (set ? 32 : 28)];
             AsbGpuContext *context =
                 g_hash_table_lookup(s->host->contexts, GUINT_TO_POINTER(handle));
-            if (context && context->process == process && in_process <= 1 &&
-                !(context->flags & ~DXG_CONTEXT_SUPPORTED_FLAGS)) {
-                *status = priority == 0 ? 0 : STATUS_NOT_SUPPORTED;
+            if (context && context->process == process && context->adapter == gpu_adapter_index(s) &&
+                in_process <= 1 && !(context->flags & ~DXG_CONTEXT_SUPPORTED_FLAGS)) {
+                if (in_process) {
+                    if (!set || priority == 0 || priority == 1) {
+                        if (set) {
+                            context->in_process_priority = priority;
+                        }
+                        result_priority = context->in_process_priority;
+                        *status = 0;
+                    }
+                } else {
+                    *status = priority == 0 ? 0 : STATUS_NOT_SUPPORTED;
+                }
             }
             trace_asb_gpupv_context_priority(handle, process, set, in_process, priority, *status);
         }
         stl_le_p(response, *status);
         if (!set) {
-            stl_le_p(response + 4, 0);
+            stl_le_p(response + 4, result_priority);
             return 8;
         }
         return 4;
@@ -6238,6 +6320,59 @@ static unsigned gpu_response(AsbGpuPv *s, VMBusChanReq *req, uint8_t response[AS
         uint32_t contexts = ldl_le_p(data + *offset + 32);
         uint32_t base = 56 + count * 4 + contexts * 4;
         uint32_t length = req->msglen - *offset;
+        if (flags == 2 && !count) {
+            if (!contexts || contexts > ASB_GPU_MAX_SIGNAL_CONTEXTS || !req->need_comp ||
+                ldl_le_p(data + *offset + 36) ||
+                (length != base && length != ROUND_UP(base, 8)) ||
+                !s->host->global_channel || !vmbus_channel_is_open(s->host->global_channel)) {
+                goto status_only;
+            }
+            uint64_t event = ldq_le_p(data + *offset + 48);
+            if (!event) {
+                goto status_only;
+            }
+            if (s->host->cpu_wait_count >= 4096) {
+                *status = STATUS_NO_MEMORY;
+                goto status_only;
+            }
+            AsbGpuDeferredDependency deps[ASB_GPU_MAX_SIGNAL_CONTEXTS] = {0};
+            AsbGpuDeferredFence fences[ASB_GPU_MAX_SIGNAL_FENCES] = {0};
+            AsbGpuDeferredSignal candidate = {
+                .process = process, .deps = deps, .fences = fences,
+            };
+            uint32_t device = 0;
+            for (unsigned i = 0; i < contexts; i++) {
+                uint32_t handle = ldl_le_p(data + *offset + 56 + i * 4);
+                AsbGpuContext *context = g_hash_table_lookup(s->host->contexts,
+                                                            GUINT_TO_POINTER(handle));
+                if (!context || !context->native_queue || (device && device != context->device)) {
+                    *status = STATUS_INVALID_PARAMETER;
+                    goto status_only;
+                }
+                device = context->device;
+                *status = gpu_deferred_context(s->host, &candidate, context);
+                if (*status) {
+                    goto status_only;
+                }
+            }
+            AsbGpuCpuWait *wait = g_try_new0(AsbGpuCpuWait, 1);
+            if (!wait) {
+                *status = STATUS_NO_MEMORY;
+                goto status_only;
+            }
+            wait->process = process;
+            wait->device = device;
+            wait->event = event;
+            wait->dereference_event = true;
+            candidate.event = wait;
+            *status = gpu_deferred_reserve(&candidate, pending_signal);
+            if (*status) {
+                g_free(wait);
+            } else if (!*pending_signal) {
+                *pending_wait = wait;
+            }
+            goto status_only;
+        }
         if (!count || count > ASB_GPU_MAX_SIGNAL_FENCES || contexts > ASB_GPU_MAX_SIGNAL_CONTEXTS ||
             (flags & ~5u) ||
             ldl_le_p(data + *offset + 36) || length < base) {
@@ -6247,8 +6382,12 @@ static unsigned gpu_response(AsbGpuPv *s, VMBusChanReq *req, uint8_t response[AS
             s->host->fences, GUINT_TO_POINTER(ldl_le_p(data + *offset + 56)));
         bool legacy = first && !first->monitored && first->backing;
         uint32_t expected = base + (legacy ? 0 : count * 8);
+        bool legacy_value_array = legacy && count == 1 &&
+            length == expected + sizeof(uint64_t) &&
+            !ldq_le_p(data + *offset + expected);
         if ((legacy && count != 1) ||
-            (length != expected && length != ROUND_UP(expected, 8))) {
+            (length != expected && length != ROUND_UP(expected, 8) &&
+             !legacy_value_array)) {
             goto status_only;
         }
         if (legacy && (flags & 1)) {
@@ -6509,6 +6648,15 @@ static unsigned gpu_response(AsbGpuPv *s, VMBusChanReq *req, uint8_t response[AS
                 stl_le_p(response + 28, s->physical_bus);
                 *status = 0;
             }
+        } else if (qatomic_read(&s->driver_package_enabled) &&
+                   query == KMT_CURRENT_DISPLAY_MODE &&
+                   bytes == sizeof(s->display_mode)) {
+            if (ldl_le_p(response + 4)) {
+                *status = STATUS_INVALID_PARAMETER;
+            } else if (s->display_mode.width && s->display_mode.height) {
+                memcpy(response + 4, &s->display_mode, sizeof(s->display_mode));
+                *status = 0;
+            }
         } else if (qatomic_read(&s->driver_package_enabled) && query == 3 && bytes == 24) {
             /* The file-backed device aperture is a dedicated virtual segment,
              * outside guest general-purpose RAM. Count only allocatable data,
@@ -6604,11 +6752,10 @@ static unsigned gpu_response(AsbGpuPv *s, VMBusChanReq *req, uint8_t response[AS
             /* DXGI CheckInterfaceSupport(IID_IDXGIDevice) probes versions
              * 0..3 and advances only after STATUS_INVALID_PARAMETER. Reject
              * an unavailable version with that status so it can reach the
-             * real D3D12 UMD; STATUS_NOT_SUPPORTED terminates the search.
-             * This does not expose a nonexistent D3D9/10/11 UMD. */
+             * real D3D12 UMD; STATUS_NOT_SUPPORTED terminates the search. */
             memset(response + 8, 0, 520);
             *status = STATUS_INVALID_PARAMETER;
-            if (version == 3) {
+            if (version == 3 || (version == 2 && s->umd_d3d11)) {
                 gpu_string(response + 8, 260, gpu_adapter_index(s) ? ASB_TEST_GUEST_DRIVER_DIR "\\" ASB_TEST_UMD_FILE : ASB_GUEST_DRIVER_DIR "\\" ASB_UMD_FILE);
                 *status = 0;
             }
@@ -7028,9 +7175,12 @@ static void gpu_notify(VMBusChannel *chan)
                         gpu_fence_value(pending_fence));
                 }
                 pending_fence = NULL;
-            } else if (command == DXG_WAIT_SYNC_OBJECT_CPU && pending_wait) {
+            } else if ((command == DXG_WAIT_SYNC_OBJECT_CPU || command == DXG_SIGNAL_SYNC_OBJECT) && pending_wait) {
                 gpu_register_cpu_wait(s->host, pending_wait);
                 pending_wait = NULL;
+                if (command == DXG_SIGNAL_SYNC_OBJECT) {
+                    gpu_flush_cpu_waits(s->host);
+                }
             } else if (command == DXG_DESTROY_SYNC_OBJECT) {
                 uint32_t handle = ldl_le_p((uint8_t *)req->msg + offset + 24);
                 gpu_dispose_fence(
@@ -7256,6 +7406,7 @@ static void gpu_close(VMBusChannel *chan)
         s->host->budget_change_pending = false;
     }
     s->adapter_opens = 0;
+    memset(&s->display_mode, 0, sizeof(s->display_mode));
     s->shared_page_gpadl = 0;
     s->io_space_start = s->io_space_length = 0;
     gpu_clear_devices(s);
@@ -7351,7 +7502,44 @@ static bool gpu_pe_resource(const uint8_t *resource, uint32_t bytes, uint32_t di
     return false;
 }
 
-static bool gpu_pe_version(const AsbGpuPe *input, uint64_t *version)
+static bool gpu_pe_export(const AsbGpuPe *pe, uint32_t rva, uint32_t bytes,
+                          const char *name)
+{
+    if (!rva || bytes < 40) {
+        return false;
+    }
+    const uint8_t *exports = gpu_pe_rva(pe, rva, bytes);
+    if (!exports) {
+        return false;
+    }
+    uint32_t function_count = ldl_le_p(exports + 20);
+    uint32_t name_count = ldl_le_p(exports + 24);
+    if (!function_count || !name_count || function_count > pe->image_bytes / 4 ||
+        name_count > pe->image_bytes / 4) {
+        return false;
+    }
+    const uint8_t *functions = gpu_pe_rva(pe, ldl_le_p(exports + 28), function_count * 4);
+    const uint8_t *names = gpu_pe_rva(pe, ldl_le_p(exports + 32), name_count * 4);
+    const uint8_t *ordinals = gpu_pe_rva(pe, ldl_le_p(exports + 36), name_count * 2);
+    if (!functions || !names || !ordinals) {
+        return false;
+    }
+    size_t length = strlen(name) + 1;
+    for (uint32_t i = 0; i < name_count; i++) {
+        const uint8_t *candidate = gpu_pe_rva(pe, ldl_le_p(names + i * 4), length);
+        if (candidate && !memcmp(candidate, name, length)) {
+            uint16_t ordinal = lduw_le_p(ordinals + i * 2);
+            if (ordinal >= function_count) {
+                return false;
+            }
+            uint32_t function = ldl_le_p(functions + ordinal * 4);
+            return function && gpu_pe_rva(pe, function, 1) != NULL;
+        }
+    }
+    return false;
+}
+
+static bool gpu_pe_version(const AsbGpuPe *input, uint64_t *version, bool *d3d11)
 {
     AsbGpuPe pe = *input;
     if (!gpu_pe_range(&pe, 0, 64) || lduw_le_p(pe.data) != 0x5a4d) {
@@ -7429,6 +7617,8 @@ static bool gpu_pe_version(const AsbGpuPe *input, uint64_t *version)
         return false;
     }
     *version = ((uint64_t)ldl_le_p(fixed + 8) << 32) | ldl_le_p(fixed + 12);
+    *d3d11 = gpu_pe_export(&pe, ldl_le_p(optional + directories),
+                          ldl_le_p(optional + directories + 4), "OpenAdapter10_2");
     return true;
 }
 
@@ -7445,7 +7635,7 @@ static bool gpu_umd_version(AsbGpuPv *s, Error **errp)
         .data = (const uint8_t *)g_mapped_file_get_contents(file),
         .bytes = g_mapped_file_get_length(file),
     };
-    bool valid = gpu_pe_version(&pe, &s->umd_version);
+    bool valid = gpu_pe_version(&pe, &s->umd_version, &s->umd_d3d11);
     g_mapped_file_unref(file);
     if (!valid) {
         error_setg(errp, "GPU-PV UMD '%s' has no valid PE VERSIONINFO resource", s->umd_path);
@@ -7517,6 +7707,7 @@ static void gpu_realize(VMBusDevice *dev, Error **errp)
 {
     AsbGpuPv *s = ASB_GPUPV(dev);
     s->umd_version_valid = false;
+    s->umd_d3d11 = false;
     if (s->umd_path) {
         if (ASB_GPUPV_GET_CLASS(s)->global) {
             error_setg(errp, "Configure the GPU-PV UMD file on the per-adapter endpoint");
