@@ -4883,7 +4883,7 @@ static unsigned gpu_surface_create(AsbGpuPv *s, VMBusChanReq *req, const uint8_t
     }
     bool native = (le32_to_cpu(description.flags) & ASB_SURFACE_NATIVE_ALLOCATION) != 0;
     bool native_texture = le32_to_cpu(description.kind) == ASB_SURFACE_KIND_NATIVE_TEXTURE;
-    if (native_texture && (!native || !(flags & 2u) || (ldl_le_p(data + 64) & 1u))) {
+    if (native_texture && (!native || (ldl_le_p(data + 64) & 1u))) {
         *status = STATUS_NOT_SUPPORTED;
         return 0;
     }
