@@ -82,7 +82,9 @@
 #define ASB_ADAPTER_HANDLE UINT32_C(0x40000041)
 #define ASB_RESPONSE_MAX (16 * 1024)
 #define ASB_HOST_LUID UINT64_C(0x0000004153420001)
-#define ASB_HOST_DDI_VERSION 0xb004 /* Published WDDM 2.6 ABI identifier. */
+#define ASB_HOST_DDI_VERSION 0xc004
+#define ASB_KMT_DRIVER_VERSION 2700
+#define ASB_DXGK_WDDM_VERSION 0x2700
 #define KMT_PHYSICAL_ADAPTER_COUNT 30
 #define KMT_PHYSICAL_ADAPTER_DEVICE_IDS 31
 #define KMT_UMD_FILE_NAME 1
@@ -6899,7 +6901,7 @@ static unsigned gpu_response(AsbGpuPv *s, VMBusChanReq *req, uint8_t response[AS
             stl_le_p(response + 4, 0);
             *status = 0;
         } else if (qatomic_read(&s->driver_package_enabled) && (query == 13 || query == 56) && bytes == 4) {
-            stl_le_p(response + 4, 2600); /* KMT_DRIVERVERSION_WDDM_2_6. */
+            stl_le_p(response + 4, ASB_KMT_DRIVER_VERSION);
             *status = 0;
         } else if (qatomic_read(&s->driver_package_enabled) && (query == 15 || query == 57) && bytes == 4) {
             stl_le_p(response + 4, 0x81); /* RenderSupported, Paravirtualized. */
@@ -7000,7 +7002,6 @@ static unsigned gpu_response(AsbGpuPv *s, VMBusChanReq *req, uint8_t response[AS
             return 0;
         }
         /* This command returns raw output bytes, without an NTSTATUS prefix.
-         * DXGK_DRIVERCAPS is the published ARM64 WDDM 2.6 (0xb004) layout.
          * Describe the single render-only virtual endpoint. Memory management,
          * preemption, display, overlays and submission remain unadvertised.
          * The UMD separately negotiates its experimental native D3D12 ABI. */
@@ -7008,11 +7009,12 @@ static unsigned gpu_response(AsbGpuPv *s, VMBusChanReq *req, uint8_t response[AS
             stq_le_p(response, UINT64_MAX);   /* HighestAcceptableAddress. */
             stl_le_p(response + 64, 1);       /* SchedulingCaps.MultiEngineAware. */
             stl_le_p(response + 76, 1);       /* NbAsymetricProcessingNodes. */
-            stl_le_p(response + 336, 0x2600); /* DXGKDDI_WDDMv2_6. */
+            stl_le_p(response + 336, ASB_DXGK_WDDM_VERSION);
             response[536] = 1;                /* SupportNonVGA. */
             stl_le_p(response + 576, 4);      /* MiscCaps.VirtualGpuOnly. */
             *status = 0;
-        } else if (query == 15 && input_size == 4 && output_size == 24 &&
+        } else if (query == 15 && input_size == 4 &&
+                   (output_size == 24 || output_size == 32) &&
                    ldl_le_p(data + *offset + 36) == 0) {
             /* DXGK_PHYSICALADAPTERCAPS for logical physical adapter zero. */
             stw_le_p(response, 1); /* NumExecutionNodes; paging node zero. */
