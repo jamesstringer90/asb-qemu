@@ -149,7 +149,7 @@ static BOOL queueReady(VuDev *dev, VuVirtq *queue)
     vmnet_network_ref _network;
     interface_ref _interface;
     int _control;
-    BOOL _started, _starting, _closed, _failed, _scheduled;
+    BOOL _started, _starting, _closed, _failed, _scheduled, _receiving;
     size_t _maxPacket;
     int _readBatch, _writeBatch, _rxIndex, _rxCount;
     NSMutableData *_rxStorage, *_txStorage;
@@ -258,8 +258,22 @@ static BOOL queueReady(VuDev *dev, VuVirtq *queue)
     });
     dispatch_source_set_cancel_handler(_controlSource, ^{ close(readFd); });
     dispatch_resume(_controlSource);
-    return vmnet_interface_set_event_callback(_interface, VMNET_INTERFACE_PACKETS_AVAILABLE,
-        _queue, ^(interface_event_t events, xpc_object_t event) { [weakPort pump]; }) == VMNET_SUCCESS;
+    return YES;
+}
+
+- (void)setReceiveEvents:(BOOL)enabled
+{
+    if (_receiving == enabled) return;
+    __weak VmnetPort *weakPort = self;
+    vmnet_interface_event_callback_t callback = ^(interface_event_t events, xpc_object_t event) {
+        [weakPort pump];
+    };
+    if (vmnet_interface_set_event_callback(_interface, VMNET_INTERFACE_PACKETS_AVAILABLE,
+            enabled ? _queue : NULL, enabled ? callback : NULL) != VMNET_SUCCESS) {
+        [self fail:"Update vmnet receive events"];
+        return;
+    }
+    _receiving = enabled;
 }
 
 - (void)watch:(int)fd callback:(vu_watch_cb)callback opaque:(void *)opaque
@@ -421,8 +435,13 @@ static BOOL queueReady(VuDev *dev, VuVirtq *queue)
 {
     VuDev *dev = &backend.dev;
     VuVirtq *queue = vu_get_queue(dev, 0);
-    if (!queueReady(dev, queue) || vu_queue_empty(dev, queue)) return NO;
+    if (!queueReady(dev, queue) || vu_queue_empty(dev, queue)) {
+        [self setReceiveEvents:NO];
+        return NO;
+    }
     if (_rxIndex == _rxCount) {
+        [self setReceiveEvents:YES];
+        if (_failed) return NO;
         for (int i = 0; i < _readBatch; i++) {
             _rxVectors[i] = (struct iovec){(char *)_rxStorage.mutableBytes + i * _maxPacket, _maxPacket};
             _rxPackets[i] = (struct vmpktdesc){_maxPacket, &_rxVectors[i], 1, 0};
@@ -454,10 +473,11 @@ static BOOL queueReady(VuDev *dev, VuVirtq *queue)
     }
     vu_queue_set_notification(dev, queue, 1);
     if (_failed) return NO;
-    if (blocked) {
-        return vu_queue_avail_bytes(dev, queue, (unsigned)(_rxPackets[_rxIndex].vm_pkt_size - VmnetHeaderLength + headerLength), 0);
-    }
-    return !vu_queue_empty(dev, queue);
+    BOOL ready = blocked
+        ? vu_queue_avail_bytes(dev, queue, (unsigned)(_rxPackets[_rxIndex].vm_pkt_size - VmnetHeaderLength + headerLength), 0)
+        : !vu_queue_empty(dev, queue);
+    if (!ready) [self setReceiveEvents:NO];
+    return ready;
 }
 
 - (void)pump
@@ -479,7 +499,7 @@ static BOOL queueReady(VuDev *dev, VuVirtq *queue)
 {
     if (_starting) return;
     if (_interface) {
-        vmnet_interface_set_event_callback(_interface, VMNET_INTERFACE_PACKETS_AVAILABLE, NULL, NULL);
+        [self setReceiveEvents:NO];
         vmnet_return_t result = vmnet_stop_interface(_interface, _queue, ^(vmnet_return_t status) {
             if (status != VMNET_SUCCESS) NSLog(@"Network worker: vmnet cleanup failed: %u", status);
             if (self->_network) { CFRelease(self->_network); self->_network = NULL; }
