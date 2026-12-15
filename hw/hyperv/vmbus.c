@@ -2014,7 +2014,7 @@ static void send_offer(VMBus *vmbus)
                 .header.message_type = VMBUS_MSG_OFFERCHANNEL,
                 .child_relid = chan->id,
                 .connection_id = chan_connection_id(chan),
-                .channel_flags = vdc->channel_flags,
+                .channel_flags = chan->dev->channel_flags,
                 .mmio_size_mb = vdc->mmio_size_mb,
                 .sub_channel_index = vmbus_channel_idx(chan),
                 .interrupt_flags = VMBUS_OFFER_INTERRUPT_DEDICATED,
