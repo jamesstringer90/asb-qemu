@@ -6310,6 +6310,9 @@ static unsigned gpu_response(AsbGpuPv *s, VMBusChanReq *req, uint8_t response[AS
             s->host->fences, GUINT_TO_POINTER(ldl_le_p(data + *offset + 56)));
         bool legacy = first && !first->monitored && first->backing;
         uint32_t expected = base + (legacy ? 0 : count * 8);
+        if (legacy && count == 1 && length >= base + 8 && !ldq_le_p(data + *offset + base)) {
+            expected += 8;
+        }
         if ((legacy && count != 1) ||
             (length != expected && length != ROUND_UP(expected, 8))) {
             goto status_only;
