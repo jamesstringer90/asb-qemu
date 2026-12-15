@@ -217,6 +217,7 @@ typedef struct AsbGpuSurfaceBacking {
 
 typedef struct AsbGpuAllocation {
     uint32_t handle, resource, process, device, gpadl;
+    uint32_t eviction_priority;
     uint64_t runtime_resource;
     bool released, opened;
     uint32_t reservation_device, reservation_resource;
@@ -5027,6 +5028,7 @@ static unsigned gpu_surface_create(AsbGpuPv *s, VMBusChanReq *req, const uint8_t
     a->resource = flags & 1 ? a->resource : 0;
     a->process = process;
     a->device = device;
+    a->eviction_priority = 0x78000000;
     backing->flags = flags;
     backing->shared_handle = flags & 2 ? a->resource : 0;
     a->runtime_resource = ldq_le_p(data + 48);
@@ -5227,6 +5229,7 @@ static unsigned gpu_surface_open(AsbGpuPv *s, VMBusChanReq *req, const uint8_t *
     a->resource = gpu_handle_value(host, host->next_resource_handle++);
     a->process = process;
     a->device = device;
+    a->eviction_priority = 0x78000000;
     a->backing = backing;
     a->opened = true;
     backing->refs++;
@@ -5411,6 +5414,60 @@ complete:
     c->pending_tail = p;
     c->pending_count++;
     return 1;
+}
+
+static unsigned gpu_surface_priority(AsbGpuPv *s, VMBusChanReq *req, const uint8_t *data,
+                                     unsigned length, uint8_t *response, bool set,
+                                     uint32_t *status)
+{
+    g_autofree AsbGpuAllocation **batch = NULL;
+    AsbGpuAllocation *single;
+    unsigned result_size = 4;
+    *status = STATUS_INVALID_PARAMETER;
+    if (ASB_GPUPV_GET_CLASS(s)->global || !s->host || !s->adapter_opens ||
+        !qatomic_read(&s->driver_package_enabled) || !req->need_comp || length < 40) {
+        goto done;
+    }
+    uint32_t process = ldl_le_p(data + 8), device = ldl_le_p(data + 24);
+    uint32_t resource = ldl_le_p(data + 28), count = ldl_le_p(data + 32);
+    AsbGpuDevice *d = g_hash_table_lookup(s->host->devices, GUINT_TO_POINTER(device));
+    if (!d || d->process != process || d->adapter != gpu_adapter_index(s) ||
+        (resource ? count != 0 : count == 0) || count > (length - 40) / 4) {
+        goto done;
+    }
+    unsigned entries = resource ? 1 : count;
+    unsigned bytes = entries * 4;
+    const uint8_t *priorities = data + 40 + count * 4;
+    if ((set && bytes > length - 40 - count * 4) || (!set && bytes > ASB_RESPONSE_MAX - 4)) {
+        goto done;
+    }
+    if (set && entries > 1) {
+        batch = g_new(AsbGpuAllocation *, entries);
+    }
+    AsbGpuAllocation **targets = batch ? batch : &single;
+    for (unsigned i = 0; i < entries; i++) {
+        uint32_t handle = resource ? 0 : ldl_le_p(data + 40 + i * 4);
+        AsbGpuAllocation *a = gpu_surface_lookup(s->host, process, device, resource, handle);
+        if (!a || a->released) {
+            goto done;
+        }
+        if (set) {
+            targets[i] = a;
+        } else {
+            stl_le_p(response + 4 + i * 4, a->eviction_priority);
+        }
+    }
+    if (set) {
+        for (unsigned i = 0; i < entries; i++) {
+            targets[i]->eviction_priority = ldl_le_p(priorities + i * 4);
+        }
+    } else {
+        result_size += bytes;
+    }
+    *status = 0;
+done:
+    stl_le_p(response, *status);
+    return result_size;
 }
 
 static unsigned gpu_surface_access(AsbGpuPv *s, VMBusChanReq *req, const uint8_t *data,
@@ -6067,6 +6124,10 @@ static unsigned gpu_response(AsbGpuPv *s, VMBusChanReq *req, uint8_t response[AS
     if (*command == 4) {
         return gpu_surface_create(s, req, data + *offset, req->msglen - *offset, response, status,
                                   pending_allocation);
+    }
+    if (*command == 59 || *command == 60) {
+        return gpu_surface_priority(s, req, data + *offset, req->msglen - *offset, response,
+                                    *command == 59, status);
     }
     if (*command == 5 || *command == 23 || *command == 24) {
         return gpu_surface_access(s, req, data + *offset, req->msglen - *offset, response, *command,
