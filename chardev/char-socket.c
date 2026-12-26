@@ -35,6 +35,7 @@
 #include "qemu/yank.h"
 #include "trace.h"
 
+#include "chardev/char-fe.h"
 #include "chardev/char-io.h"
 #include "chardev/char-socket.h"
 
@@ -488,16 +489,22 @@ static gboolean tcp_chr_read(QIOChannel *chan, GIOCondition cond, void *opaque)
 {
     Chardev *chr = CHARDEV(opaque);
     SocketChardev *s = SOCKET_CHARDEV(opaque);
-    QEMU_UNINITIALIZED uint8_t buf[CHR_READ_BUF_LEN];
+    QEMU_UNINITIALIZED uint8_t local[CHR_READ_BUF_LEN];
+    uint8_t *buf = NULL;
     int len, size;
 
     if ((s->state != TCP_CHARDEV_STATE_CONNECTED) ||
         s->max_size <= 0) {
         return TRUE;
     }
-    len = sizeof(buf);
-    if (len > s->max_size) {
-        len = s->max_size;
+    len = s->max_size;
+    if (chr->fe && chr->fe->chr_read_buffer && !s->do_telnetopt &&
+        !qemu_chr_replay(chr)) {
+        buf = chr->fe->chr_read_buffer(chr->fe->opaque, len);
+    }
+    if (!buf) {
+        buf = local;
+        len = MIN(len, (int)sizeof(local));
     }
     size = tcp_chr_recv(chr, (void *)buf, len);
     if (size == 0 || (size == -1 && errno != EAGAIN)) {

@@ -7,6 +7,7 @@ system_ss.add(when: 'CONFIG_USB', if_true: files(
   'core.c',
   'desc.c',
   'desc-msos.c',
+  'dev-usbip.c',
   'libhw.c',
   'pcap.c',
 ))

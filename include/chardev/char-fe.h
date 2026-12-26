@@ -18,6 +18,7 @@ struct CharFrontend {
     IOEventHandler *chr_event;
     IOCanReadHandler *chr_can_read;
     IOReadHandler *chr_read;
+    uint8_t *(*chr_read_buffer)(void *opaque, int len);
     BackendChangeHandler *chr_be_change;
     void *opaque;
     unsigned int tag;

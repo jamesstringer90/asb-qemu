@@ -265,6 +265,7 @@ void qemu_chr_fe_set_handlers_full(CharFrontend *c,
     }
     c->chr_can_read = fd_can_read;
     c->chr_read = fd_read;
+    c->chr_read_buffer = NULL;
     c->chr_event = fd_event;
     c->chr_be_change = be_change;
     c->opaque = opaque;
