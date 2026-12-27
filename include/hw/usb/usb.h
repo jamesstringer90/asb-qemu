@@ -221,6 +221,7 @@ enum USBDeviceFlags {
     USB_DEV_FLAG_MSOS_DESC_ENABLE,
     USB_DEV_FLAG_MSOS_DESC_IN_USE,
     USB_DEV_FLAG_IS_SCSI_STORAGE,
+    USB_DEV_FLAG_RESET_ON_XHCI_RESET,
 };
 
 /* definition of a USB device */

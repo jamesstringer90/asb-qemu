@@ -46,6 +46,7 @@ typedef struct USBIPTransfer {
     uint32_t length;
     int offset;
     bool in;
+    bool reset;
     USBIPStream *stream;
     uint8_t setup[8];
 } USBIPTransfer;
@@ -139,19 +140,26 @@ static void usbip_submit(USBIPState *s, USBPacket *p, bool in,
 {
     USBIPTransfer *t;
     uint8_t *h;
-    int ep = p->ep->nr;
-    bool iso = p->ep->type == USB_ENDPOINT_XFER_ISOC;
+    int ep = p ? p->ep->nr : 0;
+    bool iso = p && p->ep->type == USB_ENDPOINT_XFER_ISOC;
     USBIPStream *stream = &s->streams[in][ep];
 
     if (!s->dev.attached || !s->needed || len > MiB ||
         g_hash_table_size(s->pending) >= USBIP_MAX_PENDING) {
-        p->status = USB_RET_IOERROR;
+        if (p) {
+            p->status = USB_RET_IOERROR;
+        } else {
+            s->failed = true;
+            qemu_bh_schedule(s->flush);
+        }
         return;
     }
     h = usbip_enqueue(s, USBIP_HEADER + (in ? 0 : len) +
                       (iso ? USBIP_ISO_DESC : 0));
     if (!h) {
-        p->status = USB_RET_IOERROR;
+        if (p) {
+            p->status = USB_RET_IOERROR;
+        }
         return;
     }
     do {
@@ -182,6 +190,11 @@ static void usbip_submit(USBIPState *s, USBPacket *p, bool in,
         stl_be_p(h + 32, 1);
         memset(desc, 0, USBIP_ISO_DESC);
         stl_be_p(desc + 4, len);
+    }
+    if (!p) {
+        t->reset = true;
+        h[41] = USB_REQ_SET_CONFIGURATION;
+        return;
     }
     if (!ep) {
         memcpy(t->setup, s->dev.setup_buf, sizeof(t->setup));
@@ -261,6 +274,31 @@ static void usbip_stop_iso(USBIPState *s, int iface)
             stream->pending = 0;
             stream->error = false;
         }
+    }
+}
+
+static void usbip_reset(USBDevice *dev)
+{
+    USBIPState *s = USB_IP(dev);
+    bool configured = dev->configuration || g_hash_table_size(s->pending);
+
+    usbip_stop_iso(s, -1);
+    for (int i = 0; i <= 2 * USB_MAX_ENDPOINTS; i++) {
+        int pid = i & 1 ? USB_TOKEN_IN : USB_TOKEN_OUT;
+        USBEndpoint *ep = usb_ep_get(dev, pid, (i + 1) / 2);
+        USBPacket *p;
+
+        while ((p = QTAILQ_FIRST(&ep->queue))) {
+            p->status = USB_RET_REMOVE_FROM_QUEUE;
+            dev->port->ops->complete(dev->port, p);
+        }
+        ep->halted = false;
+    }
+    dev->configuration = 0;
+    memset(s->alternate, 0, sizeof(s->alternate));
+    usb_ep_reset(dev);
+    if (configured && dev->attached && s->needed) {
+        usbip_submit(s, NULL, false, 0, NULL);
     }
 }
 
@@ -513,9 +551,7 @@ static bool usbip_import(USBIPState *s, const uint8_t *h)
         stl_be_p(reply, !!s->storage);
     }
     dev->speedmask = 1 << dev->speed;
-    usb_ep_reset(dev);
-    dev->configuration = 0;
-    memset(s->alternate, 0, sizeof(s->alternate));
+    usbip_reset(dev);
     usb_device_attach(dev, &err);
     if (err) {
         error_report_err(err);
@@ -546,7 +582,7 @@ static bool usbip_reply(USBIPState *s, const uint8_t *h)
         return true;
     }
     if (command != USBIP_RET_SUBMIT || (seq & USBIP_UNLINK_BIT) ||
-        !t || actual > t->length) {
+        !t || actual > t->length || (t->reset && status)) {
         return false;
     }
     if (packets == UINT32_MAX) {
@@ -708,7 +744,8 @@ static void usbip_realize(USBDevice *dev, Error **errp)
         return;
     }
     dev->auto_attach = 0;
-    dev->flags |= 1 << USB_DEV_FLAG_IS_HOST;
+    dev->flags |= (1 << USB_DEV_FLAG_IS_HOST) |
+                  (1 << USB_DEV_FLAG_RESET_ON_XHCI_RESET);
     s->input = g_byte_array_new();
     s->output = g_byte_array_new();
     s->pending = g_hash_table_new_full(g_direct_hash, g_direct_equal,
@@ -752,6 +789,7 @@ static void usbip_class_init(ObjectClass *klass, const void *data)
     uc->unrealize = usbip_unrealize;
     uc->product_desc = "USB/IP device";
     uc->cancel_packet = usbip_cancel;
+    uc->handle_reset = usbip_reset;
     uc->handle_control = usbip_control;
     uc->handle_data = usbip_data;
     dc->vmsd = &vmstate_usbip;

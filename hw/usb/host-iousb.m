@@ -4,6 +4,7 @@
 #include "host-iousb.h"
 #import <IOUSBHost/IOUSBHost.h>
 #import <IOKit/usb/USB.h>
+#import <IOKit/usb/IOUSBHostFamilyDefinitions.h>
 
 typedef struct StorageTransfer {
     USBHostStorage *storage;
@@ -144,7 +145,8 @@ static void storage_complete(void *opaque)
     ep->idle[t->large] = t;
     t->packet = NULL;
     if (t->status != kIOReturnSuccess || t->actual > t->data.length) {
-        p->status = t->status == kIOUSBPipeStalled ?
+        p->status = (t->status == kIOUSBPipeStalled ||
+                     t->status == kUSBHostReturnPipeStalled) ?
                     USB_RET_STALL : USB_RET_IOERROR;
     } else {
         p->status = USB_RET_SUCCESS;

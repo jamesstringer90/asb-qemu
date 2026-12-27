@@ -2371,6 +2371,15 @@ static TRBCCode xhci_evaluate_slot(XHCIState *xhci, unsigned int slotid,
     return CC_SUCCESS;
 }
 
+static void xhci_reset_slot_device(XHCISlot *slot)
+{
+    USBDevice *dev = slot->uport ? slot->uport->dev : NULL;
+
+    if (dev && (dev->flags & (1 << USB_DEV_FLAG_RESET_ON_XHCI_RESET))) {
+        usb_device_reset(dev);
+    }
+}
+
 static TRBCCode xhci_reset_slot(XHCIState *xhci, unsigned int slotid)
 {
     uint32_t slot_ctx[4];
@@ -2390,6 +2399,7 @@ static TRBCCode xhci_reset_slot(XHCIState *xhci, unsigned int slotid)
         }
     }
 
+    xhci_reset_slot_device(&xhci->slots[slotid - 1]);
     xhci_dma_read_u32s(xhci, octx, slot_ctx, sizeof(slot_ctx));
     slot_ctx[3] &= ~(SLOT_STATE_MASK << SLOT_STATE_SHIFT);
     slot_ctx[3] |= SLOT_DEFAULT << SLOT_STATE_SHIFT;
@@ -2720,6 +2730,7 @@ static void xhci_reset(DeviceState *dev)
     xhci->config = 0;
 
     for (i = 0; i < xhci->numslots; i++) {
+        xhci_reset_slot_device(&xhci->slots[i]);
         xhci_disable_slot(xhci, i+1);
     }
 
