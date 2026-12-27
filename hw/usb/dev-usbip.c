@@ -3,14 +3,17 @@
 #include "qemu/main-loop.h"
 #include "qemu/module.h"
 #include "qemu/units.h"
+#include "qemu/cutils.h"
 #include "qapi/error.h"
 #include "chardev/char-fe.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
 #include "hw/usb/usb.h"
 #include "migration/vmstate.h"
+#include "host-iousb.h"
 
 #define TYPE_USB_IP "usb-ip"
+#define IOUSB_PATH "/IOUSBHostInterface/"
 OBJECT_DECLARE_SIMPLE_TYPE(USBIPState, USB_IP)
 
 enum {
@@ -49,6 +52,7 @@ typedef struct USBIPTransfer {
 
 struct USBIPState {
     USBDevice dev;
+    USBHostStorage *storage;
     CharFrontend chr;
     char *busid;
     uint32_t devid;
@@ -214,6 +218,10 @@ static void usbip_cancel(USBDevice *dev, USBPacket *p)
     if (!s->needed) {
         return;
     }
+    if (s->storage && p->ep->nr) {
+        usb_host_storage_cancel(s->storage, p);
+        return;
+    }
     g_hash_table_iter_init(&it, s->pending);
     while (g_hash_table_iter_next(&it, &key, &value)) {
         USBIPTransfer *t = value;
@@ -262,6 +270,15 @@ static void usbip_control(USBDevice *dev, USBPacket *p, int request,
     USBIPState *s = USB_IP(dev);
 
     switch (request) {
+    case EndpointOutRequest | USB_REQ_CLEAR_FEATURE:
+        if (s->storage) {
+            if (value || length ||
+                !usb_host_storage_clear_halt(s->storage, index)) {
+                p->status = USB_RET_STALL;
+            }
+            return;
+        }
+        break;
     case DeviceOutRequest | USB_REQ_SET_ADDRESS:
         dev->addr = value;
         return;
@@ -325,6 +342,7 @@ static void usbip_iso(USBIPState *s, USBPacket *p, size_t length)
 
 static void usbip_data(USBDevice *dev, USBPacket *p)
 {
+    USBIPState *s = USB_IP(dev);
     size_t length = usb_packet_size(p);
 
     if (length > INT_MAX || p->actual_length < 0 ||
@@ -335,10 +353,14 @@ static void usbip_data(USBDevice *dev, USBPacket *p)
     length -= p->actual_length;
     switch (p->ep->type) {
     case USB_ENDPOINT_XFER_ISOC:
-        usbip_iso(USB_IP(dev), p, length);
+        usbip_iso(s, p, length);
         return;
     case USB_ENDPOINT_XFER_BULK:
         length = MIN(length, MiB);
+        if (s->storage) {
+            usb_host_storage_submit(s->storage, p, length);
+            return;
+        }
         break;
     case USB_ENDPOINT_XFER_INT:
         break;
@@ -346,7 +368,21 @@ static void usbip_data(USBDevice *dev, USBPacket *p)
         p->status = USB_RET_STALL;
         return;
     }
-    usbip_submit(USB_IP(dev), p, p->pid == USB_TOKEN_IN, length, NULL);
+    usbip_submit(s, p, p->pid == USB_TOKEN_IN, length, NULL);
+}
+
+void usbip_complete_data(USBPacket *p, size_t actual)
+{
+    USBDevice *dev = p->ep->dev;
+
+    if (p->status == USB_RET_SUCCESS && actual == MiB &&
+        (size_t)p->actual_length < usb_packet_size(p)) {
+        usbip_data(dev, p);
+        if (p->status == USB_RET_ASYNC) {
+            return;
+        }
+    }
+    usb_packet_complete(dev, p);
 }
 
 static void usbip_endpoints(USBIPState *s)
@@ -460,6 +496,22 @@ static bool usbip_import(USBIPState *s, const uint8_t *h)
     default:
         return false;
     }
+    if (!strcmp(s->busid, "asb") &&
+        !memcmp(h + 8, IOUSB_PATH, strlen(IOUSB_PATH))) {
+        const char *id = (const char *)h + 8 + strlen(IOUSB_PATH);
+        uint64_t entry;
+        uint8_t *reply;
+
+        if (id[16] || qemu_strtou64(id, NULL, 16, &entry) || !entry) {
+            return false;
+        }
+        s->storage = usb_host_storage_open(entry);
+        reply = usbip_enqueue(s, 4);
+        if (!reply) {
+            return false;
+        }
+        stl_be_p(reply, !!s->storage);
+    }
     dev->speedmask = 1 << dev->speed;
     usb_ep_reset(dev);
     dev->configuration = 0;
@@ -546,14 +598,7 @@ static bool usbip_reply(USBIPState *s, const uint8_t *h)
     g_hash_table_remove(s->pending, key);
     if (p) {
         if (p->ep->nr) {
-            if (!status && actual == MiB &&
-                (size_t)p->actual_length < usb_packet_size(p)) {
-                usbip_data(&s->dev, p);
-                if (p->status == USB_RET_ASYNC) {
-                    return true;
-                }
-            }
-            usb_packet_complete(&s->dev, p);
+            usbip_complete_data(p, actual);
         } else {
             usb_generic_async_ctrl_complete(&s->dev, p);
         }
@@ -621,6 +666,7 @@ static void usbip_close(USBIPState *s)
     if (s->dev.attached) {
         usb_device_detach(&s->dev);
     }
+    g_clear_pointer(&s->storage, usb_host_storage_close);
     usbip_stop_iso(s, -1);
     g_clear_pointer(&s->config, g_bytes_unref);
     g_hash_table_remove_all(s->pending);
@@ -641,6 +687,9 @@ static void usbip_event(void *opaque, QEMUChrEvent event)
         stw_be_p(h, USBIP_VERSION);
         stw_be_p(h + 2, OP_REQ_IMPORT);
         memcpy(h + 8, s->busid, strlen(s->busid));
+        if (!strcmp(s->busid, "asb")) {
+            memcpy(h + 36, "USB1", 4);
+        }
     } else if (event == CHR_EVENT_CLOSED) {
         usbip_close(s);
     }

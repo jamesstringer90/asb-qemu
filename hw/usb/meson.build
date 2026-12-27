@@ -45,7 +45,10 @@ system_ss.add(when: 'CONFIG_USB_AUDIO', if_true: files('dev-audio.c'))
 system_ss.add(when: 'CONFIG_USB_SERIAL', if_true: files('dev-serial.c'))
 system_ss.add(when: 'CONFIG_USB_NETWORK', if_true: files('dev-network.c'))
 if host_os == 'darwin'
-  system_ss.add(when: 'CONFIG_USB', if_true: files('dev-usbip.c'))
+  system_ss.add(when: 'CONFIG_USB', if_true: [
+    files('dev-usbip.c', 'host-iousb.m'),
+    dependency('appleframeworks', modules: ['IOUSBHost', 'Foundation', 'IOKit']),
+  ])
 endif
 if host_os != 'windows'
   system_ss.add(when: 'CONFIG_USB_STORAGE_MTP', if_true: files('dev-mtp.c'))
